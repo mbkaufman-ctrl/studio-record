@@ -12,6 +12,7 @@ bundle="$stage/$name"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources/Licenses"
 /usr/bin/install -m 755 target/release/studio-record "$bundle/Contents/MacOS/studio-record"
 cp packaging/macos/Info.plist "$bundle/Contents/"
+cp packaging/macos/icon/Assets.car packaging/macos/icon/AppIcon.icns "$bundle/Contents/Resources/"
 cp LICENSE-* assets/fonts/*-OFL.txt "$bundle/Contents/Resources/Licenses/"
 for key in CFBundleDisplayName CFBundleName; do
     /usr/libexec/PlistBuddy -c "Set :$key Studio Record Development" "$bundle/Contents/Info.plist"

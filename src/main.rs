@@ -80,7 +80,10 @@ fn main() -> eframe::Result<()> {
     {
         // Child viewports share the root GL configuration, including its alpha channel.
         viewport = viewport.with_transparent(true).with_fullsize_content_view(true)
-            .with_titlebar_shown(false).with_title_shown(false).with_titlebar_buttons_shown(false);
+            .with_titlebar_shown(false).with_title_shown(false).with_titlebar_buttons_shown(false)
+            // An empty icon tells eframe not to replace the Dock icon with
+            // egui's logo at run time, so the bundle's AppIcon.icns shows.
+            .with_icon(egui::IconData::default());
     }
     if checking {
         viewport = viewport.with_active(false);
