@@ -30,3 +30,21 @@ jobs:
 
       - name: Test
         run: cargo test --locked --release
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+
+      # The same installer the release ships, ad-hoc signed, to download from
+      # the run's artifacts and try before merging.
+      - name: Build the installer disk image
+        run: |
+          python -m pip install --require-hashes --no-deps -r scripts/dmg-requirements.txt
+          SIGN_IDENTITY=- scripts/bundle-macos.sh
+          PYTHON=python scripts/make-dmg.sh "dist/Studio Record.app" dist/Studio-Record.dmg
+
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5.0.0
+        with:
+          name: Studio-Record-dmg-preview
+          path: dist/Studio-Record.dmg
+          retention-days: 7

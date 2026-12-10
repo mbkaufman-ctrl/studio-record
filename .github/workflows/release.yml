@@ -3,6 +3,7 @@
 #
 #   push to main → test → version 0.3.<run> → build with Sparkle + sign
 #   (Developer ID) → notarize + staple → zip → EdDSA-sign → appcast.xml
+#   → Studio-Record.dmg (drag-to-Applications installer, signed + notarized)
 #   → GitHub Release "v0.3.<run>" (published only once complete)
 #
 # Required repository secrets (Settings → Secrets and variables → Actions):
@@ -55,6 +56,14 @@ jobs:
         run: rustup toolchain install stable --profile minimal && rustup default stable
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+
+      # Installed before any secret is on disk; every file is pinned by hash.
+      - name: Install the disk image builder
+        run: python -m pip install --require-hashes --no-deps -r scripts/dmg-requirements.txt
 
       - name: Test
         run: cargo test --locked --release
@@ -156,6 +165,28 @@ jobs:
           (cd dist && shasum -a 256 "$zip" > "$zip.sha256")
           echo "zip=dist/$zip" >> "$GITHUB_OUTPUT"
 
+      # The installer people download first. Updates use the zip above.
+      - name: Build, sign and notarize the installer
+        id: dmg
+        env:
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          dmg=dist/Studio-Record.dmg
+          PYTHON=python scripts/make-dmg.sh "dist/Studio Record.app" "$dmg"
+          codesign --force --timestamp --sign "Developer ID Application" "$dmg"
+          key="$RUNNER_TEMP/AuthKey.p8"
+          printf '%s\n' "$APPLE_API_KEY_P8" > "$key"
+          xcrun notarytool submit "$dmg" \
+            --key "$key" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER_ID" \
+            --wait --timeout 30m
+          rm -f "$key"
+          xcrun stapler staple "$dmg"
+          spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
+          (cd dist && shasum -a 256 Studio-Record.dmg > Studio-Record.dmg.sha256)
+          echo "dmg=$dmg" >> "$GITHUB_OUTPUT"
+
       # The release stays a draft until the appcast is attached, so
       # .../releases/latest/download/appcast.xml never points at a half-made release.
       - name: Publish GitHub Release
@@ -163,10 +194,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.version.outputs.version }}
           ZIP: ${{ steps.package.outputs.zip }}
+          DMG: ${{ steps.dmg.outputs.dmg }}
           SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
         run: |
           tag="v$VERSION"
-          gh release create "$tag" "$ZIP" "$ZIP.sha256" \
+          gh release create "$tag" "$DMG" "$DMG.sha256" "$ZIP" "$ZIP.sha256" \
             --draft \
             --target "$GITHUB_SHA" \
             --title "Studio Record $VERSION" \

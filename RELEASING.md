@@ -12,6 +12,7 @@ pull request ──► CI: build + test on a Mac (must pass)
       ▼
 Release workflow ──► test ──► version 0.3.<run> ──► build with Sparkle + sign
                  ──► notarize with Apple + staple ──► zip ──► EdDSA-sign the zip
+                 ──► Studio-Record.dmg ──► sign + notarize + staple the dmg
                  ──► GitHub Release v0.3.<run> + appcast.xml
                                                   │
 Studio Record (every 4 hours, or Check for updates… in the menu bar)
@@ -37,9 +38,28 @@ Changes that only touch Markdown files or `shots/` don't trigger a release.
 
 ### The first install
 
+The installer link always points to the newest release:
+https://github.com/mbkaufman-ctrl/studio-record/releases/latest/download/Studio-Record.dmg
+
+Open it and drag Studio Record onto Applications **before** opening the app.
+An app opened straight from Downloads runs from a temporary read-only copy
+(App Translocation), and updates can't replace it there.
+
 Versions before the updater (v0.2.x, and development builds such as
-"Studio Record Development") can't update themselves. Install the first
-`v0.3.x` release once by hand. From then on every release arrives in the app.
+"Studio Record Development") can't update themselves. Install from the link
+above once. From then on every release arrives in the app.
+
+Each release publishes:
+
+| File | For |
+|---|---|
+| `Studio-Record.dmg` | First install: drag to Applications. Signed, notarized, stapled. |
+| `Studio-Record-v….zip` | In-app updates (Sparkle). |
+| `appcast.xml` | The update feed installed apps read. |
+| `*.sha256` | Checksums. |
+
+Every pull request's CI run also builds the installer (ad-hoc signed) as a
+downloadable artifact, **Studio-Record-dmg-preview**, to try before merging.
 macOS asks again for camera, microphone and screen permission the first
 time, because the bundle differs from a development build.
 
@@ -131,7 +151,14 @@ Open the failed run under **Actions**. The step that failed tells you where:
 | Notarize and staple | API key revoked, or Apple rejected the build. Read Apple's report with the submission ID from the log: `xcrun notarytool log <id> --key AuthKey_XXXXXXXXXX.p8 --key-id <key id> --issuer <issuer id>` |
 | Fetch Sparkle | Download failed or the checksum changed. Never skip the checksum. |
 | Derive the update public key | `SPARKLE_ED_PRIVATE_KEY` is missing or isn't a `generate_keys -x` export. |
+| Build, sign and notarize the installer | `dmgbuild` failed, or Apple rejected the disk image. Read the notarization log as above. |
 | Publish GitHub Release | A release with that version already exists. Start a new run to get a new number. Re-running an old run is refused once a newer release exists. A draft left over from a failed run can be deleted. |
+
+## Updating dmgbuild
+
+Change the versions and `--hash` values in `scripts/dmg-requirements.txt`.
+Each wheel's sha256 is listed under "Download files" on pypi.org. The window
+layout lives in `packaging/macos/dmg-settings.py`.
 
 ## Updating Sparkle
 

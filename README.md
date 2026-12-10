@@ -7,14 +7,18 @@ Teams, Meet or Zoom as a camera.
 
 ## Download
 
-Get the Apple silicon macOS build on the [Releases page](https://github.com/mbkaufman-ctrl/studio-record/releases).
-Unzip the download and open **Studio Record.app** directly, or run
-**Install Studio Record.command** when included to copy it into your personal
-Applications folder and set up the BlackHole 2ch virtual microphone. The
-installer uses the official Homebrew cask when Homebrew is available and
-opens the driver's official download page otherwise. Open **Settings →
-Setup check** to check permissions and audio. See the release notes for
-macOS signing details.
+**[Download Studio Record for Mac](https://github.com/mbkaufman-ctrl/studio-record/releases/latest/download/Studio-Record.dmg)**
+(Apple silicon, macOS 12 or later). Open the disk image and drag **Studio
+Record** onto **Applications**, then open it from Applications. That's the only
+install: from then on Studio Record offers each new version itself
+(**Check for updates…** in its menu-bar menu checks right away).
+
+For the virtual microphone, install BlackHole 2ch (`brew install --cask
+blackhole-2ch`, or from the driver's official download page). Open **Settings →
+Setup check** to check permissions and audio. Every release is signed with a
+Developer ID and notarized by Apple; see the
+[Releases page](https://github.com/mbkaufman-ctrl/studio-record/releases) for
+release notes and checksums.
 
 The source includes Windows and Linux builds. See [Building](#building)
 for platform scripts.
