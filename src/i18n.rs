@@ -60,6 +60,15 @@ impl Lang {
 
 static CURRENT: AtomicU8 = AtomicU8::new(Lang::En as u8);
 
+/// The language is global, and tests run in parallel: every test that builds
+/// the app (which applies the saved language) or switches language holds this
+/// lock, so one test can't change the language under another.
+#[cfg(test)]
+pub fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 pub fn set(language: Lang) {
     CURRENT.store(language as u8, Ordering::Relaxed);
 }

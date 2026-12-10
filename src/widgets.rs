@@ -252,7 +252,12 @@ pub fn meter(ui: &mut Ui, t: &Tokens, level: f32, width: f32) {
 
 /// Control-panel tile with an optional audio meter beside the icon.
 /// `on` tints it with the accent (live / recording / selected).
-pub fn tile(ui: &mut Ui, t: &Tokens, size: egui::Vec2, icon: Icon, level: Option<f32>, caption: &str, on: bool, warn: bool) -> Response {
+/// A toolbar tile: icon (with an optional level meter) over a caption.
+///
+/// `caption` is the full name, used for the tooltip and VoiceOver. On the tile
+/// it is shown when it fits; otherwise `short`, and only as a last resort a
+/// smaller font, so a caption is never cut off.
+pub fn tile(ui: &mut Ui, t: &Tokens, size: egui::Vec2, icon: Icon, level: Option<f32>, caption: &str, short: Option<&str>, on: bool, warn: bool) -> Response {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let hovered = resp.hovered();
     let pressed = resp.is_pointer_button_down_on();
@@ -315,10 +320,31 @@ pub fn tile(ui: &mut Ui, t: &Tokens, size: egui::Vec2, icon: Icon, level: Option
     let cap_c = if on || warn { fg } else { t.text_secondary };
     if !compact {
         let clipped = p.with_clip_rect(r.shrink(2.0));
-        let font = if on && matches!(icon, Icon::Stop) { mono_medium(10.5) } else { font_semibold(11.0) };
-        paint_text(&clipped, pos2(r.center().x, r.center().y + 10.0), Align2::CENTER_CENTER, &i18n::tr(caption), font, cap_c);
+        let timer = on && matches!(icon, Icon::Stop);
+        let font = |size: f32| if timer { mono_medium(size) } else { font_semibold(size) };
+        let (text, font) = fit_caption(&clipped, caption, short, if timer { 10.5 } else { 11.0 }, r.width() - TILE_CAPTION_INSET, font);
+        paint_text(&clipped, pos2(r.center().x, r.center().y + 10.0), Align2::CENTER_CENTER, &text, font, cap_c);
     }
     resp.accessible_name(i18n::tr(caption)).on_hover_tr(caption).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Horizontal room a tile caption needs inside the tile's edge.
+pub const TILE_CAPTION_INSET: f32 = 8.0;
+
+/// Picks the tile caption that fits `room`: the full caption, then the short
+/// one, then the short one in a smaller font (down to 9.5 pt).
+pub fn fit_caption(painter: &egui::Painter, caption: &str, short: Option<&str>, size: f32, room: f32, font: impl Fn(f32) -> FontId) -> (String, FontId) {
+    let width = |text: &str, size: f32| text_galley(painter, text, font(size), Color32::WHITE).size().x;
+    let full = i18n::tr(caption).into_owned();
+    if width(&full, size) <= room {
+        return (full, font(size));
+    }
+    let fallback = short.map_or(full, |short| i18n::tr(short).into_owned());
+    let mut fitted = size;
+    while fitted > 9.5 && width(&fallback, fitted) > room {
+        fitted -= 0.5;
+    }
+    (fallback, font(fitted))
 }
 
 pub fn scene_tab(ui: &mut Ui, t: &Tokens, size: egui::Vec2, number: usize, name: &str, active: bool, compact: bool) -> Response {
@@ -611,6 +637,7 @@ mod tests {
 
     #[test]
     fn hebrew_glyphs_read_from_the_right() {
+        let _language = i18n::test_lock();
         let ctx = egui::Context::default();
         theme::install_fonts(&ctx);
         ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -633,6 +660,7 @@ mod tests {
 
     #[test]
     fn language_menu_can_be_used_from_the_keyboard() {
+        let _language = i18n::test_lock();
         use egui::{ComboBox, Event, Key, Modifiers};
         use i18n::Lang;
 
