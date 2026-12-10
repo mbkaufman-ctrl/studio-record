@@ -316,6 +316,8 @@ pub struct StudioApp {
     menu_bar: Option<crate::menu_bar::MenuBar>,
     #[cfg(target_os = "macos")]
     menu_events: Receiver<crate::menu_bar::Action>,
+    #[cfg(target_os = "macos")]
+    updater: Option<crate::updater::Updater>,
     finishing: Vec<Recording>,
     engine: Arc<Mutex<Engine>>,
     mics: Vec<String>,
@@ -455,6 +457,8 @@ impl StudioApp {
             };
             (bar, receiver)
         };
+        #[cfg(target_os = "macos")]
+        let updater = if live { objc2::MainThreadMarker::new().and_then(crate::updater::Updater::start) } else { None };
         let mut app = StudioApp {
             s,
             live,
@@ -477,6 +481,8 @@ impl StudioApp {
             menu_bar,
             #[cfg(target_os = "macos")]
             menu_events,
+            #[cfg(target_os = "macos")]
+            updater,
             finishing: Vec::new(),
             engine,
             mics: Vec::new(),
@@ -1273,6 +1279,24 @@ impl StudioApp {
         self.mic_meter = Some((self.s.mic.clone(), capture, track));
     }
 
+    /// Keeps Sparkle away from a running lecture, and installs an accepted
+    /// update once the studio is idle, after saving settings.
+    #[cfg(target_os = "macos")]
+    fn update_updater(&mut self, frame: &mut eframe::Frame) {
+        let Some(updater) = &self.updater else { return };
+        let live = self.vcam.as_ref().is_some_and(|camera| matches!(camera.status(), VcamStatus::On { .. }));
+        let busy = live || self.recording.is_some() || !self.finishing.is_empty();
+        if updater.tick(busy) {
+            if let Some(storage) = frame.storage_mut() {
+                eframe::App::save(self, storage);
+                storage.flush();
+            }
+            if let Some(updater) = &self.updater {
+                updater.install();
+            }
+        }
+    }
+
     #[cfg(target_os = "macos")]
     fn update_menu_bar(&mut self, ctx: &egui::Context) {
         use crate::menu_bar::Action;
@@ -1295,6 +1319,11 @@ impl StudioApp {
                 Action::Settings => {
                     self.restore_studio(ctx);
                     self.settings_open = true;
+                }
+                Action::CheckForUpdates => {
+                    if let Some(updater) = &self.updater {
+                        updater.check_now();
+                    }
                 }
                 Action::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             }
@@ -1344,8 +1373,11 @@ impl StudioApp {
         rows.extend([
             (tr("Open the studio window").into_owned(), Some(Action::Restore)),
             (format!("{}…  ⌘,", tr("Settings")), Some(Action::Settings)),
-            (tr("Quit").into_owned(), Some(Action::Quit)),
         ]);
+        if self.updater.is_some() {
+            rows.push((format!("{}…", tr("Check for updates")), Some(Action::CheckForUpdates)));
+        }
+        rows.push((tr("Quit").into_owned(), Some(Action::Quit)));
         bar.update(marker, rows);
     }
 
@@ -1533,6 +1565,8 @@ impl eframe::App for StudioApp {
             // a hidden root that doesn't yet have a visible child viewport.
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
         }
+        #[cfg(target_os = "macos")]
+        self.update_updater(frame);
         if self.reopen_requested {
             self.reopen_requested = false;
             if let Some(storage) = frame.storage_mut() {

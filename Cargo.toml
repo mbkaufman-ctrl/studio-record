@@ -1,6 +1,6 @@
 [package]
 name = "studio-record"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.95"
 description = "Open-source lecture studio: camera + screen + iPad scenes, recording and a virtual camera for video calls."
@@ -34,7 +34,7 @@ global-hotkey = "0.10"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", features = ["NSArray", "NSString", "NSDictionary", "NSValue", "NSError", "NSObject", "NSNotification", "NSRunLoop", "NSDate", "NSKeyValueObserving", "NSProcessInfo", "NSURL", "NSURLRequest", "NSGeometry", "NSThread"] }
+objc2-foundation = { version = "0.3", features = ["NSArray", "NSBundle", "NSString", "NSDictionary", "NSValue", "NSError", "NSObject", "NSNotification", "NSRunLoop", "NSDate", "NSKeyValueObserving", "NSProcessInfo", "NSURL", "NSURLRequest", "NSGeometry", "NSThread"] }
 objc2-av-foundation = { version = "0.3", features = ["AVCaptureDevice", "AVCaptureSession", "AVCaptureInput", "AVCaptureOutputBase", "AVCaptureVideoDataOutput", "AVMediaFormat", "AVCaptureSessionPreset", "block2", "dispatch2", "objc2-core-media", "objc2-core-video", "objc2-core-graphics"] }
 objc2-core-audio-types = "0.3"
 objc2-core-media = { version = "0.3", features = ["CMSampleBuffer", "CMFormatDescription", "CMTime", "CMSync", "CMSimpleQueue", "objc2-core-video", "objc2-core-audio-types"] }

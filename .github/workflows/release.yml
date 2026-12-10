@@ -1,0 +1,184 @@
+# Every push to main becomes a signed, notarized release on GitHub, and every
+# installed copy of Studio Record offers it as an update (Sparkle).
+#
+#   push to main → test → version 0.3.<run> → build with Sparkle + sign
+#   (Developer ID) → notarize + staple → zip → EdDSA-sign → appcast.xml
+#   → GitHub Release "v0.3.<run>" (published only once complete)
+#
+# Required repository secrets (Settings → Secrets and variables → Actions):
+#   MACOS_CERT_P12_BASE64   Developer ID Application certificate + key, .p12, base64
+#   MACOS_CERT_PASSWORD     password chosen when exporting that .p12
+#   APPLE_API_KEY_P8        App Store Connect API key file contents (AuthKey_XXXX.p8)
+#   APPLE_API_KEY_ID        that key's ID
+#   APPLE_API_ISSUER_ID     the issuer ID shown above the keys list
+#   SPARKLE_ED_PRIVATE_KEY  Sparkle EdDSA private key (`generate_keys -x` output)
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - "shots/**"
+      - ".github/workflows/ci.yml"
+  workflow_dispatch:
+
+# One release at a time; never cancel a half-published release. If several
+# pushes queue up, GitHub keeps only the newest waiting run. That's fine: main
+# only moves forward, so the newest build contains the skipped ones.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  # Official Sparkle release; the checksum is GitHub's published asset digest.
+  SPARKLE_VERSION: "2.10.1"
+  SPARKLE_SHA256: 1a856d2a9edb8e628de88121d7be04cf0e2167f8641650b78fca00b14244cf27
+
+jobs:
+  release:
+    name: Build, sign, notarize, publish
+    # Only main is ever signed and published: forks, and manual runs started on
+    # another branch, skip this job.
+    if: github.repository == 'mbkaufman-ctrl/studio-record' && github.ref == 'refs/heads/main'
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      # rustup ships on GitHub's macOS runners, so the job that holds the
+      # signing key needs no third-party action to install Rust.
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Test
+        run: cargo test --locked --release
+
+      - name: Fetch Sparkle
+        run: |
+          archive="$RUNNER_TEMP/Sparkle-$SPARKLE_VERSION.tar.xz"
+          curl -fsSL --retry 3 -o "$archive" \
+            "https://github.com/sparkle-project/Sparkle/releases/download/$SPARKLE_VERSION/Sparkle-$SPARKLE_VERSION.tar.xz"
+          echo "$SPARKLE_SHA256  $archive" | shasum -a 256 -c -
+          mkdir -p "$RUNNER_TEMP/sparkle"
+          tar -xJf "$archive" -C "$RUNNER_TEMP/sparkle"
+          echo "SPARKLE_FRAMEWORK=$RUNNER_TEMP/sparkle/Sparkle.framework" >> "$GITHUB_ENV"
+          echo "SIGN_UPDATE=$RUNNER_TEMP/sparkle/bin/sign_update" >> "$GITHUB_ENV"
+
+      - name: Derive the update public key
+        env:
+          SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
+        run: |
+          [ -n "$SPARKLE_ED_PRIVATE_KEY" ] || { echo "::error::SPARKLE_ED_PRIVATE_KEY secret is missing"; exit 1; }
+          brew list openssl@3 > /dev/null 2>&1 || brew install openssl@3
+          public=$(printf '%s' "$SPARKLE_ED_PRIVATE_KEY" | scripts/sparkle-public-key.sh)
+          echo "SPARKLE_PUBLIC_ED_KEY=$public" >> "$GITHUB_ENV"
+          echo "Update key: \`$public\`" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Stamp version
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(scripts/ci-set-version.sh "$GITHUB_RUN_NUMBER")
+          # A re-run keeps its original run number. Never publish below the
+          # current latest release: installed copies would stop seeing updates.
+          latest=$(gh release view --json tagName --jq .tagName 2>/dev/null | sed 's/^v//' || true)
+          if [ -n "$latest" ] && [ "$latest" != "$version" ] \
+             && [ "$(printf '%s\n%s\n' "$latest" "$version" | sort -V | tail -1)" = "$latest" ]; then
+            echo "::error::v$version is older than the latest release v$latest. Start a new run (Actions → Release → Run workflow) instead of re-running this one."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Releasing $version" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Import Developer ID certificate
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          keychain_password=$(openssl rand -base64 24)
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          printf '%s' "$MACOS_CERT_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -P "$MACOS_CERT_PASSWORD" \
+            -A -t cert -f pkcs12 -k "$keychain"
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s \
+            -k "$keychain_password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" \
+            $(security list-keychains -d user | tr -d '"')
+          security find-identity -v -p codesigning "$keychain" | grep -q "Developer ID Application" \
+            || { echo "::error::No Developer ID Application identity in the .p12"; exit 1; }
+
+      - name: Build and sign the app
+        env:
+          SIGN_IDENTITY: Developer ID Application
+          SIGN_TIMESTAMP: --timestamp
+        run: |
+          scripts/bundle-macos.sh
+          app="dist/Studio Record.app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          codesign -d --entitlements - "$app" > /dev/null
+          test -d "$app/Contents/Frameworks/Sparkle.framework"
+          [ "$(/usr/libexec/PlistBuddy -c 'Print :SUPublicEDKey' "$app/Contents/Info.plist")" = "$SPARKLE_PUBLIC_ED_KEY" ]
+
+      - name: Notarize and staple
+        env:
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          key="$RUNNER_TEMP/AuthKey.p8"
+          printf '%s\n' "$APPLE_API_KEY_P8" > "$key"
+          ditto -c -k --keepParent "dist/Studio Record.app" "$RUNNER_TEMP/notarize.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" \
+            --key "$key" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER_ID" \
+            --wait --timeout 30m
+          rm -f "$key" "$RUNNER_TEMP/notarize.zip"
+          xcrun stapler staple "dist/Studio Record.app"
+          spctl --assess --type execute --verbose=2 "dist/Studio Record.app"
+
+      - name: Package
+        id: package
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          zip="Studio-Record-v$VERSION-macos-arm64.zip"
+          ditto -c -k --sequesterRsrc --keepParent "dist/Studio Record.app" "dist/$zip"
+          (cd dist && shasum -a 256 "$zip" > "$zip.sha256")
+          echo "zip=dist/$zip" >> "$GITHUB_OUTPUT"
+
+      # The release stays a draft until the appcast is attached, so
+      # .../releases/latest/download/appcast.xml never points at a half-made release.
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
+          ZIP: ${{ steps.package.outputs.zip }}
+          SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
+        run: |
+          tag="v$VERSION"
+          gh release create "$tag" "$ZIP" "$ZIP.sha256" \
+            --draft \
+            --target "$GITHUB_SHA" \
+            --title "Studio Record $VERSION" \
+            --generate-notes
+          gh release view "$tag" --json body --jq .body > "$RUNNER_TEMP/notes.md"
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/$(basename "$ZIP")"
+          printf '%s' "$SPARKLE_ED_PRIVATE_KEY" \
+            | scripts/ci-appcast.sh "$VERSION" "$ZIP" "$url" "$RUNNER_TEMP/notes.md" > dist/appcast.xml
+          xmllint --noout dist/appcast.xml
+          gh release upload "$tag" dist/appcast.xml
+          gh release edit "$tag" --draft=false --latest
+
+      - name: Remove signing keychain
+        if: always()
+        run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2>/dev/null || true
