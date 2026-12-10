@@ -15,6 +15,8 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp target/release/studio-record "$APP/Contents/MacOS/studio-record"
 cp packaging/macos/Info.plist "$APP/Contents/Info.plist"
+# The icon Finder and the Dock show (scripts/make-app-icon.sh).
+cp packaging/macos/icon/Assets.car packaging/macos/icon/AppIcon.icns "$APP/Contents/Resources/"
 mkdir -p "$APP/Contents/Resources/Licenses"
 cp LICENSE-MIT LICENSE-APACHE assets/fonts/*-OFL.txt "$APP/Contents/Resources/Licenses/"
 # Optional: ship FFmpeg inside the app so recording works with no setup.

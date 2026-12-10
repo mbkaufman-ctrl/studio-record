@@ -154,6 +154,15 @@ Open the failed run under **Actions**. The step that failed tells you where:
 | Build, sign and notarize the installer | `dmgbuild` failed, or Apple rejected the disk image. Read the notarization log as above. |
 | Publish GitHub Release | A release with that version already exists. Start a new run to get a new number. Re-running an old run is refused once a newer release exists. A draft left over from a failed run can be deleted. |
 
+## Changing the app icon
+
+Replace `packaging/macos/icon/source.*` with a square, opaque image (1024 px or
+larger). Then run `scripts/make-app-icon.sh` on a Mac with Xcode 26 or later
+and commit what it writes in `packaging/macos/icon/`. Leave the corners square:
+macOS 26 and later round them, and put an already-rounded icon on a grey
+tile. Releases use the committed files, so CI doesn't need Xcode's `actool`.
+The menu-bar item is separate and stays as it is.
+
 ## Updating dmgbuild
 
 Change the versions and `--hash` values in `scripts/dmg-requirements.txt`.

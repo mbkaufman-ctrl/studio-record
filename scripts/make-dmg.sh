@@ -14,10 +14,8 @@ out="${2:?output .dmg path}"
 python="${PYTHON:-python3}"
 
 [ -d "$app/Contents/MacOS" ] || { echo "not an app bundle: $app" >&2; exit 1; }
-icon=""
-if [ -f "$app/Contents/Resources/AppIcon.icns" ]; then
-  icon="$app/Contents/Resources/AppIcon.icns"
-fi
+# The disk's own icon: rounded, since disk icons are shown exactly as drawn.
+icon=packaging/macos/icon/VolumeIcon.icns
 
 rm -f "$out"
 "$python" -m dmgbuild \
