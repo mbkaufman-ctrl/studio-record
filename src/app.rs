@@ -4490,7 +4490,7 @@ impl StudioApp {
                 _ => None,
             };
             let tile = ui.add_enabled_ui(enabled, |ui| {
-                widgets::tile(ui, &colors, vec2(width, height), icon, level, label, active, warning)
+                widgets::tile(ui, &colors, vec2(width, height), icon, level, label, TRANSPORT_SHORT[index], active, warning)
             }).inner;
             if tile.clicked() {
                 action = Some(index);
@@ -5210,6 +5210,12 @@ fn transport_width(index: usize, height: f32, recording: bool) -> f32 {
     [54.0, 54.0, 54.0, 80.0, 64.0, 72.0, 42.0, 42.0, 46.0][index]
 }
 
+/// What a toolbar tile shows when its full caption doesn't fit (English, for
+/// example). The full caption stays in the tooltip and for VoiceOver. Not
+/// "Camera": the first scene is called that.
+const TRANSPORT_SHORT: [Option<&str>; 9] =
+    [None, None, None, Some("Microphone"), Some("Screen"), Some("Video"), None, None, None];
+
 const PANEL_BUTTONS: [&str; 9] = ["Go live", "Record", "Pause", "Mic", "Screen audio", "Video", "Back", "Next", "Output"];
 
 #[cfg(target_os = "macos")]
@@ -5283,7 +5289,8 @@ mod scene_editor_tests {
                 egui::Shape::Text(label) if label.galley.text() == caption => Some(label.pos + label.galley.size() / 2.0),
                 _ => None
             }).unwrap_or_else(|| panic!("missing control: {caption}"));
-            let ordered = ["Go live", "Record", "Standby", "Microphone audio", "Screen audio", "Camera video", "Back", "Next"]
+            // English shows the short captions; the full names are tooltips.
+            let ordered = ["Go live", "Record", "Standby", "Microphone", "Screen", "Video", "Back", "Next"]
                 .map(position);
             assert!(ordered.windows(2).all(|pair| pair[0].x < pair[1].x), "{ordered:?}");
             assert!(ordered.iter().all(|pos| pos.x < 920.0 && (pos.y - ordered[0].y).abs() < 1.0), "{ordered:?}");
@@ -5301,6 +5308,41 @@ mod scene_editor_tests {
             assert!(!app.s.screen_audio_muted);
             assert!(!app.s.camera_on);
         }
+        app.mixer.stop();
+    }
+
+    #[test]
+    fn toolbar_captions_are_never_cut_off() {
+        let ctx = egui::Context::default();
+        let cc = eframe::CreationContext::_new_kittest(ctx.clone());
+        let mut app = StudioApp::new(&cc, Some(PathBuf::from("unused.png")));
+        let tokens = Tokens::light();
+        ctx.global_style_mut(|style| style.animation_time = 0.0);
+        app.s.panel_buttons = [true; 9];
+        let input = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1100.0, 180.0))),
+            ..Default::default()
+        };
+        for lang in [Lang::En, Lang::He] {
+            i18n::set(lang);
+            // Captions show from 46 pt; docked panels are always 56 pt.
+            for (floating, height) in [(false, 56.0), (true, 46.0), (true, 51.0), (true, 56.0)] {
+                app.s.panel_height = height;
+                let output = ctx.run_ui(input(), |ui| app.panel_contents(ui, &tokens, floating, true));
+                for (index, full) in ["Microphone audio", "Screen audio", "Camera video"].into_iter().enumerate() {
+                    let painter = ctx.layer_painter(egui::LayerId::background());
+                    let shown = |text: &str| widgets::text_galley(&painter, &tr(text), font(11.0), Color32::WHITE).text().to_owned();
+                    let candidates = [Some(full), TRANSPORT_SHORT[index + 3]].map(|text| text.map(shown));
+                    let (bounds, clip) = output.shapes.iter().find_map(|entry| match &entry.shape {
+                        egui::Shape::Text(label) if candidates.iter().flatten().any(|text| text == label.galley.text()) =>
+                            Some((Rect::from_min_size(label.pos, label.galley.size()), entry.clip_rect)),
+                        _ => None,
+                    }).unwrap_or_else(|| panic!("{lang:?} {height}: no caption for {full}"));
+                    assert!(clip.contains_rect(bounds), "{lang:?} {height}: {full} is cut off: {bounds:?} in {clip:?}");
+                }
+            }
+        }
+        i18n::set(Lang::En);
         app.mixer.stop();
     }
 
