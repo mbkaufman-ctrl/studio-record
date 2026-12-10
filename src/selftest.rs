@@ -40,6 +40,22 @@ pub fn run(secs: u64) -> i32 {
             return 0;
         }
     }
+    if std::env::var_os("SELFTEST_VIRTUAL_CAMERA").is_some() {
+        // Alternating primary colors let an independent receiver identify our frames.
+        let camera = crate::vcam::VirtualCamera::start(1920, 1080, 30, None);
+        let tx = camera.sender();
+        let colors = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]];
+        let frames = colors.map(|color| std::sync::Arc::new(crate::frame::Frame::new(
+            1920, 1080, color.repeat(1920 * 1080),
+        )));
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(secs) {
+            let _ = tx.try_send(frames[start.elapsed().as_secs() as usize % frames.len()].clone());
+            std::thread::sleep(Duration::from_millis(33));
+        }
+        println!("virtual camera: {:?}", camera.status());
+        return i32::from(!matches!(camera.status(), crate::vcam::VcamStatus::On { .. }));
+    }
     let devices = capture::list_devices();
     println!("devices:");
     for d in &devices {
@@ -52,8 +68,8 @@ pub fn run(secs: u64) -> i32 {
 
     let settings = MixSettings { size: mixer::OutputSize::P720, ..Default::default() };
     let scenes = vec![
-        Scene { name: "Screen + Face".into(), layout: Layout::Pip { main: Role::Screen, pip: Role::Camera } },
-        Scene { name: "Face".into(), layout: Layout::Full(Role::Camera) },
+        Scene { name: "Screen + Face".into(), layout: Layout::Pip { main: Role::Screen, pip: Role::Camera }, overlay: None, window: None, link_url: None, overlay_hidden: false, shared_file: None, mirror_camera: None },
+        Scene { name: "Face".into(), layout: Layout::Full(Role::Camera), overlay: None, window: None, link_url: None, overlay_hidden: false, shared_file: None, mirror_camera: None },
     ];
     let mixer = Mixer::start(settings, scenes, 0);
     let mut handles = Vec::new();
@@ -82,6 +98,9 @@ pub fn run(secs: u64) -> i32 {
     println!("ffmpeg: {}  encoder: {enc}", ff.display());
     let folder = std::env::temp_dir().join("studio-record-selftest");
     let rec = match Recording::start(RecordRequest {
+        high_quality: false,
+        prefix: "StudioRecord".into(),
+        timestamp: true,
         ffmpeg: ff.clone(),
         encoder: enc,
         folder: folder.clone(),

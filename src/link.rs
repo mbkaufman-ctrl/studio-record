@@ -15,8 +15,8 @@ use crate::frame::{FpsMeter, FrameSlot};
 use parking_lot::Mutex;
 use std::sync::Arc;
 
-pub const PAGE_W: f64 = 1280.0;
-pub const PAGE_H: f64 = 720.0;
+pub const PAGE_W: f64 = 1920.0;
+pub const PAGE_H: f64 = 1080.0;
 
 pub fn normalize_url(s: &str) -> Option<String> {
     let s = s.trim();
@@ -43,7 +43,7 @@ mod mac {
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
     use objc2::{msg_send, sel, MainThreadMarker, MainThreadOnly};
-    use objc2_app_kit::{NSBackingStoreType, NSEvent, NSEventModifierFlags, NSEventType, NSImage, NSWindow, NSWindowStyleMask};
+    use objc2_app_kit::{NSBackingStoreType, NSBitmapImageRep, NSEvent, NSEventModifierFlags, NSEventType, NSImage, NSWindow, NSWindowStyleMask};
     use objc2_foundation::{NSError, NSNumber, NSPoint, NSRect, NSSize, NSString, NSURLRequest, NSURL};
     use objc2_web_kit::{WKInactiveSchedulingPolicy, WKSnapshotConfiguration, WKWebView, WKWebViewConfiguration};
     use std::ffi::c_void;
@@ -70,7 +70,49 @@ mod mac {
         h: f64,
     }
 
+    use objc2::{DefinedClass, define_class};
+    use objc2_foundation::{NSObject, NSObjectProtocol};
+    use objc2_web_kit::{WKNavigation, WKNavigationDelegate};
+
+    struct NavigationState {
+        ready: AtomicBool,
+        error: Arc<Mutex<Option<String>>>,
+    }
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[ivars = NavigationState]
+        struct PageObserver;
+        unsafe impl NSObjectProtocol for PageObserver {}
+        unsafe impl WKNavigationDelegate for PageObserver {
+            #[unsafe(method(webView:didCommitNavigation:))]
+            unsafe fn committed(&self, _view: &WKWebView, _nav: Option<&WKNavigation>) {
+                *self.ivars().error.lock() = None;
+                self.ivars().ready.store(true, Ordering::Relaxed);
+            }
+            #[unsafe(method(webView:didFailProvisionalNavigation:withError:))]
+            unsafe fn failed_to_open(&self, _view: &WKWebView, _nav: Option<&WKNavigation>, error: &NSError) {
+                self.fail(error);
+            }
+            #[unsafe(method(webView:didFailNavigation:withError:))]
+            unsafe fn failed_to_load(&self, _view: &WKWebView, _nav: Option<&WKNavigation>, error: &NSError) {
+                self.fail(error);
+            }
+        }
+    );
+
+    impl PageObserver {
+        fn fail(&self, error: &NSError) {
+            if error.code() != -999 { // WebKit cancels the old request when navigating again.
+                self.ivars().ready.store(false, Ordering::Relaxed);
+                *self.ivars().error.lock() = Some(error.localizedDescription().to_string());
+            }
+        }
+    }
+
     pub struct LinkPage {
+        observer: Retained<PageObserver>,
         window: Retained<NSWindow>,
         web: Retained<WKWebView>,
         pub slot: FrameSlot,
@@ -106,10 +148,18 @@ mod mac {
                     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15",
                 )));
                 window.setContentView(Some(&web));
+                window.setContentAspectRatio(NSSize::new(PAGE_W, PAGE_H));
                 // Parked off-screen until "Show page" — it keeps rendering.
                 window.setFrameOrigin(NSPoint::new(-30000.0, -30000.0));
-                window.orderBack(None);
+                window.orderOut(None);
+                let error = Arc::new(Mutex::new(None));
+                let observer = PageObserver::alloc(mtm).set_ivars(NavigationState {
+                    ready: AtomicBool::new(false), error: error.clone(),
+                });
+                let observer: Retained<PageObserver> = msg_send![super(observer), init];
+                web.setNavigationDelegate(Some(objc2::runtime::ProtocolObject::from_ref(&*observer)));
                 LinkPage {
+                    observer,
                     window,
                     web,
                     slot: FrameSlot::default(),
@@ -119,7 +169,7 @@ mod mac {
                     shown: false,
                     url: String::new(),
                     max_width: 1920,
-                    error: Arc::new(Mutex::new(None)),
+                    error,
                 }
             }
         }
@@ -132,8 +182,12 @@ mod mac {
                     return;
                 };
                 *self.error.lock() = None;
-                let req = NSURLRequest::requestWithURL(&nsurl);
-                self.web.loadRequest(&req);
+                if nsurl.isFileURL() {
+                    self.web.loadFileURL_allowingReadAccessToURL(&nsurl, &nsurl);
+                } else {
+                    let req = NSURLRequest::requestWithURL(&nsurl);
+                    self.web.loadRequest(&req);
+                }
             }
             self.url = u;
         }
@@ -160,19 +214,34 @@ mod mac {
             unsafe { self.web.reload() };
         }
 
-        /// Next slide: a real Right-arrow key press inside the page.
         pub fn next(&self) {
-            self.key(124, '\u{F703}');
+            self.navigate_slide(true);
         }
-        /// Previous slide: Left arrow.
         pub fn prev(&self) {
-            self.key(123, '\u{F702}');
+            self.navigate_slide(false);
         }
 
-        fn key(&self, code: u16, ch: char) {
+        fn navigate_slide(&self, forward: bool) {
+            let web = self.web.clone();
+            let window = self.window.clone();
+            let fallback_rtl = crate::i18n::rtl();
+            let done = block2::RcBlock::new(move |result: *mut AnyObject, _: *mut NSError| {
+                let rtl = if result.is_null() {
+                    fallback_rtl
+                } else {
+                    unsafe { (&*result.cast::<NSString>()).to_string() == "rtl" }
+                };
+                let (code, ch) = if forward != rtl { (124, '\u{F703}') } else { (123, '\u{F702}') };
+                Self::key(&web, &window, code, ch);
+            });
+            let direction = NSString::from_str("getComputedStyle(document.body || document.documentElement).direction");
+            unsafe { self.web.evaluateJavaScript_completionHandler(&direction, Some(&done)) };
+        }
+
+        fn key(web: &WKWebView, window: &NSWindow, code: u16, ch: char) {
             let chars = NSString::from_str(&ch.to_string());
-            let wn = self.window.windowNumber();
-            self.window.makeFirstResponder(Some(&self.web));
+            let wn = window.windowNumber();
+            window.makeFirstResponder(Some(web));
             for ty in [NSEventType::KeyDown, NSEventType::KeyUp] {
                 let ev = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
                     ty,
@@ -188,9 +257,9 @@ mod mac {
                 );
                 if let Some(ev) = ev {
                     if ty == NSEventType::KeyDown {
-                        self.web.keyDown(&ev);
+                        web.keyDown(&ev);
                     } else {
-                        self.web.keyUp(&ev);
+                        web.keyUp(&ev);
                     }
                 }
             }
@@ -212,7 +281,7 @@ mod mac {
                     app.activateIgnoringOtherApps(true);
                 } else {
                     self.window.setFrameOrigin(NSPoint::new(-30000.0, -30000.0));
-                    self.window.orderBack(None);
+                    self.window.orderOut(None);
                 }
             }
         }
@@ -224,6 +293,10 @@ mod mac {
             if self.shown && !self.window.isVisible() {
                 self.set_shown(false);
             }
+            if !self.observer.ivars().ready.load(Ordering::Relaxed) {
+                self.slot.clear();
+                return;
+            }
             if self.url.is_empty() || self.pending.load(Ordering::SeqCst) || self.last_snap.elapsed() < Duration::from_millis(66) {
                 return;
             }
@@ -232,16 +305,19 @@ mod mac {
             let slot = self.slot.clone();
             let pending = self.pending.clone();
             let fps = self.fps.clone();
-            let maxw = self.max_width as f64;
             unsafe {
                 let cfg = WKSnapshotConfiguration::new(MainThreadMarker::from(&*self.window));
-                let scale = self.window.backingScaleFactor().max(1.0);
-                let frame: NSRect = msg_send![&*self.web, frame];
-                let want_pt = (maxw / scale).min(frame.size.width.max(1.0));
-                cfg.setSnapshotWidth(Some(&NSNumber::new_f64(want_pt)));
+                // WebKit takes the capture area in view points and the output
+                // width separately. A small AppKit view must not cap the
+                // number of pixels delivered to the mixer.
+                let bounds: NSRect = msg_send![&*self.web, bounds];
+                cfg.setRect(bounds);
+                let backing_scale = self.window.backingScaleFactor().max(1.0);
+                let snapshot_points = f64::from(self.max_width) / backing_scale;
+                cfg.setSnapshotWidth(Some(&NSNumber::new_f64(snapshot_points)));
                 let block = block2::RcBlock::new(move |img: *mut NSImage, _err: *mut NSError| {
                     if let Some(img) = img.as_ref() {
-                        if let Some(f) = image_to_frame(img, maxw as usize) {
+                        if let Some(f) = image_to_frame(img) {
                             slot.put(f);
                             fps.lock().tick();
                         }
@@ -259,15 +335,22 @@ mod mac {
         }
     }
 
-    unsafe fn image_to_frame(img: &NSImage, max_w: usize) -> Option<crate::frame::Frame> {
-        let cg = img.CGImageForProposedRect_context_hints(std::ptr::null_mut(), None, None)?;
+    unsafe fn image_to_frame(img: &NSImage) -> Option<crate::frame::Frame> {
+        // NSImage's context-based conversion can select a lower-resolution
+        // representation. Read the original WebKit bitmap when available.
+        let cg = img.representations().iter()
+            .filter_map(|rep| rep.downcast::<NSBitmapImageRep>().ok())
+            .filter_map(|rep| rep.CGImage())
+            .max_by_key(|cg| {
+                let ptr = &**cg as *const _ as *const c_void;
+                CGImageGetWidth(ptr).saturating_mul(CGImageGetHeight(ptr))
+            })
+            .or_else(|| img.CGImageForProposedRect_context_hints(std::ptr::null_mut(), None, None))?;
         let p = &*cg as *const _ as *const c_void;
-        let (sw, sh) = (CGImageGetWidth(p), CGImageGetHeight(p));
-        if sw == 0 || sh == 0 {
+        let (w, h) = (CGImageGetWidth(p), CGImageGetHeight(p));
+        if w == 0 || h == 0 {
             return None;
         }
-        let k = (max_w as f64 / sw as f64).min(1.0);
-        let (w, h) = (((sw as f64 * k) as usize).max(1), ((sh as f64 * k) as usize).max(1));
         let mut data = vec![0u8; w * h * 4];
         let cs = CGColorSpaceCreateDeviceRGB();
         // RGBA, premultiplied alpha, big-endian byte order.

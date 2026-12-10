@@ -12,7 +12,8 @@ name = "studio-record"
 path = "src/main.rs"
 
 [dependencies]
-eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "persistence", "wayland", "x11"] }
+ab_glyph = "0.2"
+eframe = { version = "0.37", default-features = false, features = ["clipboard", "default_fonts", "glow", "persistence", "wayland", "x11"] }
 egui = "0.37"
 serde = { version = "1", features = ["derive"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
@@ -39,9 +40,9 @@ objc2-core-audio-types = "0.3"
 objc2-core-media = { version = "0.3", features = ["CMSampleBuffer", "CMFormatDescription", "CMTime", "CMSync", "CMSimpleQueue", "objc2-core-video", "objc2-core-audio-types"] }
 objc2-core-video = { version = "0.3", features = ["CVPixelBuffer", "CVImageBuffer", "CVBuffer", "CVReturn", "CVPixelBufferPool"] }
 objc2-core-foundation = "0.3"
-objc2-app-kit = { version = "0.3", features = ["NSWindow", "NSView", "NSResponder", "NSEvent", "NSImage", "NSGraphicsContext", "NSApplication", "NSRunningApplication", "NSGraphics", "NSScreen", "objc2-core-foundation", "objc2-core-graphics"] }
+objc2-app-kit = { version = "0.3", features = ["NSWindow", "NSView", "NSResponder", "NSEvent", "NSImage", "NSImageRep", "NSBitmapImageRep", "NSGraphicsContext", "NSApplication", "NSRunningApplication", "NSGraphics", "NSScreen", "objc2-core-foundation", "objc2-core-graphics"] }
 objc2-web-kit = { version = "0.3", features = ["WKWebView", "WKWebViewConfiguration", "WKPreferences", "WKSnapshotConfiguration", "WKNavigation", "WKNavigationDelegate", "WKWebsiteDataStore", "block2", "objc2-app-kit"] }
-objc2-screen-capture-kit = { version = "0.3", features = ["SCShareableContent", "SCStream", "SCError", "block2", "objc2-core-media", "objc2-core-graphics", "objc2-core-foundation", "dispatch2"] }
+objc2-screen-capture-kit = { version = "0.3", features = ["SCShareableContent", "SCContentSharingPicker", "SCStream", "SCError", "block2", "objc2-core-media", "objc2-core-graphics", "objc2-core-foundation", "dispatch2"] }
 dispatch2 = "0.3"
 block2 = "0.6"
 winit = "0.30"

@@ -65,20 +65,105 @@ impl Layout {
 pub struct Scene {
     pub name: String,
     pub layout: Layout,
+    #[serde(default)]
+    pub overlay: Option<Overlay>,
+    #[serde(default)]
+    pub window: Option<WindowSource>,
+    #[serde(default)]
+    pub link_url: Option<String>,
+    #[serde(default)]
+    pub overlay_hidden: bool,
+    #[serde(default)]
+    pub shared_file: Option<String>,
+    #[serde(default)]
+    pub mirror_camera: Option<bool>,
+}
+
+impl Scene {
+    pub fn output_layout(&self) -> Layout {
+        match self.layout {
+            Layout::Pip { mut main, pip: Role::Camera } => {
+                if main == Role::Screen && self.shared_file.is_some() {
+                    main = Role::Link;
+                }
+                if self.overlay_hidden { Layout::Full(main) } else { Layout::Pip { main, pip: Role::Camera } }
+            }
+            Layout::Full(Role::Screen) if self.shared_file.is_some() => Layout::Full(Role::Link),
+            layout => layout,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct Overlay {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub shape: PipShape,
+}
+
+impl Overlay {
+    pub fn default_scene_placement() -> Self {
+        Self { x: 0.029, y: 0.94, width: 0.1645, shape: PipShape::Circle }
+    }
+
+    pub fn from_settings(settings: &MixSettings) -> Self {
+        let width = settings.pip_size.fraction()
+            * if settings.pip_shape == PipShape::Circle { 0.75 } else { 1.0 };
+        let height = match settings.pip_shape {
+            PipShape::Rounded => width,
+            PipShape::Square | PipShape::Circle => width * 16.0 / 9.0,
+        };
+        let x = 0.022 / (1.0 - width);
+        let y = (0.022 * 16.0 / 9.0) / (1.0 - height);
+        let (x, y) = match settings.pip_corner {
+            Corner::TopLeft => (x, y),
+            Corner::TopRight => (1.0 - x, y),
+            Corner::BottomLeft => (x, 1.0 - y),
+            Corner::BottomRight => (1.0 - x, 1.0 - y),
+        };
+        Self { x, y, width, shape: settings.pip_shape }
+    }
+
+    fn rect(self, w: i32, h: i32) -> Rect {
+        let width = ((w as f32 * self.width.clamp(0.05, 1.0)) as i32).clamp(1, w);
+        let (width, height) = match self.shape {
+            PipShape::Rounded => (width, (width * 9 / 16).clamp(1, h)),
+            PipShape::Square | PipShape::Circle => (width.min(h), width.min(h)),
+        };
+        Rect {
+            x: (self.x.clamp(0.0, 1.0) * (w - width) as f32).round() as i32,
+            y: (self.y.clamp(0.0, 1.0) * (h - height) as f32).round() as i32,
+            w: width,
+            h: height,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowSource {
+    #[serde(default)]
+    pub stopped: bool,
+    pub device: Option<String>,
 }
 
 pub const SCENE_SET: u32 = 2;
 
 pub fn default_scenes() -> Vec<Scene> {
-    vec![
-        Scene { name: "Face".into(), layout: Layout::Full(Role::Camera) },
-        Scene { name: "Screen + Face".into(), layout: Layout::Pip { main: Role::Screen, pip: Role::Camera } },
-        Scene { name: "Link + Face".into(), layout: Layout::Pip { main: Role::Link, pip: Role::Camera } },
-        Scene { name: "iPad + Face".into(), layout: Layout::Pip { main: Role::Tablet, pip: Role::Camera } },
-        Scene { name: "Screen".into(), layout: Layout::Full(Role::Screen) },
-        Scene { name: "Link".into(), layout: Layout::Full(Role::Link) },
-        Scene { name: "iPad".into(), layout: Layout::Full(Role::Tablet) },
-    ]
+    [
+        ("Camera", Layout::Full(Role::Camera)),
+        ("Window sharing", Layout::Pip { main: Role::Screen, pip: Role::Camera }),
+        ("Link", Layout::Pip { main: Role::Link, pip: Role::Camera }),
+    ].into_iter().map(|(name, layout)| Scene {
+        name: name.into(),
+        layout,
+        overlay: matches!(layout, Layout::Pip { .. }).then(Overlay::default_scene_placement),
+        window: None,
+        link_url: None,
+        overlay_hidden: false,
+        shared_file: None,
+        mirror_camera: None,
+    }).collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,6 +194,7 @@ impl PipSize {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PipShape {
     Rounded,
+    Square,
     Circle,
 }
 
@@ -116,6 +202,7 @@ pub enum PipShape {
 pub enum OutputSize {
     P720,
     P1080,
+    P2160,
 }
 
 impl OutputSize {
@@ -123,12 +210,14 @@ impl OutputSize {
         match self {
             OutputSize::P720 => (1280, 720),
             OutputSize::P1080 => (1920, 1080),
+            OutputSize::P2160 => (3840, 2160),
         }
     }
     pub fn label(self) -> &'static str {
         match self {
             OutputSize::P720 => "720p",
             OutputSize::P1080 => "1080p",
+            OutputSize::P2160 => "4K",
         }
     }
 }
@@ -147,6 +236,7 @@ pub struct MixSettings {
     pub pip_size: PipSize,
     pub pip_shape: PipShape,
     pub mirror_camera: bool,
+    pub shared_overlay: Option<Overlay>,
     pub transition: Transition,
 }
 
@@ -159,6 +249,7 @@ impl Default for MixSettings {
             pip_size: PipSize::Medium,
             pip_shape: PipShape::Rounded,
             mirror_camera: false,
+            shared_overlay: None,
             transition: Transition::Fade,
         }
     }
@@ -174,6 +265,41 @@ pub struct MixerState {
     pub sources: HashMap<Role, FrameSlot>,
     /// Pause: outputs show a still of the last picture with a pause mark.
     pub hold: bool,
+    pub standby: Option<FrameRef>,
+    slide_fade: Option<SlideFade>,
+}
+
+struct SlideFade {
+    before: FrameRef,
+    requested: Instant,
+    started: Option<Instant>,
+}
+
+impl SlideFade {
+    fn progress(&mut self, current: &Frame, now: Instant) -> Option<f32> {
+        if self.before.width != current.width || self.before.height != current.height {
+            return None;
+        }
+        if self.started.is_none() {
+            if now.duration_since(self.requested) >= Duration::from_secs(1) {
+                return None;
+            }
+            // Ignore page chrome at the bottom and small changes such as hover.
+            let w = current.width as usize;
+            let h = current.height as usize;
+            let changed = (1..16).flat_map(|y| (1..16).map(move |x| (x, y)))
+                .filter(|&(x, y)| {
+                    let i = ((y * h / 18) * w + x * w / 16) * 4;
+                    (0..3).any(|c| self.before.data[i + c].abs_diff(current.data[i + c]) > 12)
+                })
+                .take(3).count() >= 3;
+            if changed {
+                self.started = Some(now);
+            }
+        }
+        let progress = self.started.map_or(0.0, |start| now.duration_since(start).as_secs_f32() / FADE.as_secs_f32());
+        (progress < 1.0).then_some(progress)
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -197,7 +323,7 @@ impl Mixer {
     pub fn start(settings: MixSettings, scenes: Vec<Scene>, active: usize) -> Mixer {
         let active = active.min(scenes.len().saturating_sub(1));
         let m = Mixer {
-            state: Arc::new(Mutex::new(MixerState { settings, scenes, active, from: None, sources: HashMap::new(), hold: false })),
+            state: Arc::new(Mutex::new(MixerState { settings, scenes, active, from: None, sources: HashMap::new(), hold: false, standby: None, slide_fade: None })),
             program: FrameSlot::default(),
             outputs: Arc::new(Mutex::new(Vec::new())),
             stats: Arc::new(Mutex::new(MixStats::default())),
@@ -211,6 +337,15 @@ impl Mixer {
 
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
+    }
+
+    pub fn fade_next_slide(&self) {
+        let mut state = self.state.lock();
+        state.slide_fade = state.sources.get(&Role::Link).and_then(FrameSlot::get).map(|before| SlideFade {
+            before,
+            requested: Instant::now(),
+            started: None,
+        });
     }
 
     pub fn switch_to(&self, idx: usize) {
@@ -239,6 +374,9 @@ impl Mixer {
 
     pub fn set_source(&self, role: Role, slot: Option<FrameSlot>) {
         let mut s = self.state.lock();
+        if role == Role::Link {
+            s.slide_fade = None;
+        }
         match slot {
             Some(sl) => {
                 s.sources.insert(role, sl);
@@ -268,7 +406,7 @@ impl Mixer {
         let mut held: Option<FrameRef> = None;
 
         while !self.stop.load(Ordering::SeqCst) {
-            let (settings, layout, from_layout, t, slots, hold) = {
+            let (settings, layout, from_layout, t, slots, hold, standby) = {
                 let mut s = self.state.lock();
                 let mut t = 1.0f32;
                 let mut from_layout = None;
@@ -278,18 +416,33 @@ impl Mixer {
                         s.from = None;
                     } else {
                         t = e.as_secs_f32() / FADE.as_secs_f32();
-                        from_layout = s.scenes.get(fi).map(|sc| sc.layout);
+                        from_layout = s.scenes.get(fi).map(|sc| (sc.output_layout(), sc.overlay, sc.mirror_camera));
                     }
                 }
-                let layout = s.scenes.get(s.active).map(|sc| sc.layout).unwrap_or(Layout::Full(Role::Camera));
-                (s.settings.clone(), layout, from_layout, t, s.sources.clone(), s.hold)
+                let layout = s.scenes.get(s.active).map(|sc| (sc.output_layout(), sc.overlay, sc.mirror_camera)).unwrap_or((Layout::Full(Role::Camera), None, None));
+                (s.settings.clone(), layout, from_layout, t, s.sources.clone(), s.hold, s.standby.clone())
             };
             let period = Duration::from_secs_f64(1.0 / settings.fps.clamp(5, 60) as f64);
             let started = Instant::now();
             let (w, h) = settings.size.dims();
 
-            let frames: HashMap<Role, FrameRef> =
+            let mut frames: HashMap<Role, FrameRef> =
                 slots.iter().filter_map(|(r, sl)| sl.get().map(|f| (*r, f))).collect();
+
+            let slide = {
+                let mut state = self.state.lock();
+                let slide = state.slide_fade.as_mut().and_then(|fade| {
+                    let current = frames.get(&Role::Link)?;
+                    if hold || from_layout.is_some() || !layout.0.roles().contains(&Role::Link) {
+                        return None;
+                    }
+                    fade.progress(current, started).map(|t| (fade.before.clone(), t))
+                });
+                if slide.is_none() {
+                    state.slide_fade = None;
+                }
+                slide
+            };
 
             let mut out = take_buffer(&mut pool, w, h);
             if hold {
@@ -298,11 +451,20 @@ impl Mixer {
                     held = self.program.get().filter(|f| f.width == w && f.height == h);
                 }
                 let buf = Arc::get_mut(&mut out).expect("unique");
-                match &held {
-                    Some(src) => buf.data.copy_from_slice(&src.data),
-                    None => buf.data.fill(0),
+                if let Some(card) = standby {
+                    buf.data.fill(0);
+                    for pixel in buf.data.chunks_exact_mut(4) {
+                        pixel[3] = 255;
+                    }
+                    painter.draw(&mut buf.data, w, h, &card, Rect { x: 0, y: 0, w: w as i32, h: h as i32 },
+                        Fit::Contain, false, Mask::None, Role::Link);
+                } else {
+                    match &held {
+                        Some(src) => buf.data.copy_from_slice(&src.data),
+                        None => buf.data.fill(0),
+                    }
+                    paint_hold(&mut buf.data, w, h);
                 }
-                paint_hold(&mut buf.data, w, h);
                 buf.restamp();
                 for (_, tx) in self.outputs.lock().iter() {
                     let _ = tx.try_send(out.clone());
@@ -329,6 +491,18 @@ impl Mixer {
                     painter.paint(fl, &frames, &settings, &mut pb.data, w, h);
                     let eased = ease_out(t);
                     blend(&mut buf.data, &pb.data, eased);
+                    from_pool.push(prev);
+                } else if let Some((before, progress)) = slide.filter(|(before, _)| {
+                    frames.get(&Role::Link).is_some_and(|current| !Arc::ptr_eq(before, current))
+                }) {
+                    let mut prev = take_buffer(&mut from_pool, w, h);
+                    let pb = Arc::get_mut(&mut prev).expect("unique");
+                    let current = frames.insert(Role::Link, before);
+                    painter.paint(layout, &frames, &settings, &mut pb.data, w, h);
+                    if let Some(current) = current {
+                        frames.insert(Role::Link, current);
+                    }
+                    blend(&mut buf.data, &pb.data, ease_out(progress));
                     from_pool.push(prev);
                 }
                 buf.restamp();
@@ -467,7 +641,7 @@ struct Painter {
 }
 
 impl Painter {
-    fn paint(&mut self, layout: Layout, frames: &HashMap<Role, FrameRef>, s: &MixSettings, out: &mut [u8], w: u32, h: u32) {
+    fn paint(&mut self, (layout, overlay, mirror): (Layout, Option<Overlay>, Option<bool>), frames: &HashMap<Role, FrameRef>, s: &MixSettings, out: &mut [u8], w: u32, h: u32) {
         for px in out.chunks_exact_mut(4) {
             px[0] = BACKGROUND[0];
             px[1] = BACKGROUND[1];
@@ -477,39 +651,30 @@ impl Painter {
         let (wi, hi) = (w as i32, h as i32);
         let fit_for = |r: Role| if r == Role::Camera { Fit::Cover } else { Fit::Contain };
         let _ = Role::Link;
-        let mirror_for = |r: Role| r == Role::Camera && s.mirror_camera;
+        let mirror = if s.shared_overlay.is_some() { s.mirror_camera } else { mirror.unwrap_or(s.mirror_camera) };
+        let mirror_for = |r: Role| r == Role::Camera && mirror;
         match layout {
             Layout::Full(r) => {
                 if let Some(f) = frames.get(&r) {
-                    self.draw(out, w, h, f, Rect { x: 0, y: 0, w: wi, h: hi }, fit_for(r), mirror_for(r), Mask::None);
+                    self.draw(out, w, h, f, Rect { x: 0, y: 0, w: wi, h: hi }, fit_for(r), mirror_for(r), Mask::None, r);
                 }
             }
             Layout::Pip { main, pip } => {
                 let main_frame = frames.get(&main);
                 if let Some(f) = main_frame {
-                    self.draw(out, w, h, f, Rect { x: 0, y: 0, w: wi, h: hi }, fit_for(main), mirror_for(main), Mask::None);
+                    self.draw(out, w, h, f, Rect { x: 0, y: 0, w: wi, h: hi }, fit_for(main), mirror_for(main), Mask::None, main);
                 }
                 if let Some(f) = frames.get(&pip) {
-                    let margin = (wi as f32 * 0.022) as i32;
-                    let pw = (wi as f32 * s.pip_size.fraction()) as i32;
-                    let ph = match s.pip_shape {
-                        PipShape::Rounded => pw * 9 / 16,
-                        PipShape::Circle => pw * 3 / 4,
-                    };
-                    let pw = if s.pip_shape == PipShape::Circle { ph } else { pw };
-                    let (x, y) = match s.pip_corner {
-                        Corner::TopLeft => (margin, margin),
-                        Corner::TopRight => (wi - pw - margin, margin),
-                        Corner::BottomLeft => (margin, hi - ph - margin),
-                        Corner::BottomRight => (wi - pw - margin, hi - ph - margin),
-                    };
-                    let mask = match s.pip_shape {
-                        PipShape::Rounded => Mask::Rounded(ph as f32 * 0.09),
+                    let overlay = s.shared_overlay.or(overlay).unwrap_or_else(|| Overlay::from_settings(s));
+                    let r = overlay.rect(wi, hi);
+                    let mask = match overlay.shape {
+                        PipShape::Rounded => Mask::Rounded(r.h as f32 * 0.09),
+                        PipShape::Square => Mask::Rounded(r.h as f32 * 0.107),
                         PipShape::Circle => Mask::Circle,
                     };
-                    let r = Rect { x, y, w: pw, h: ph };
                     shadow(out, w, h, r, mask);
-                    self.draw(out, w, h, f, r, Fit::Cover, mirror_for(pip), mask);
+                    overlay_outline(out, w, h, r, mask);
+                    self.draw(out, w, h, f, r, Fit::Cover, mirror_for(pip), mask, pip);
                 }
             }
             Layout::Split { left, right } => {
@@ -521,21 +686,21 @@ impl Painter {
                     let fit = fit_for(left);
                     let r = if fit == Fit::Contain { contain_rect(f, lr) } else { lr };
                     shadow(out, w, h, r, Mask::Rounded(pad as f32 * 0.6));
-                    self.draw(out, w, h, f, r, fit, mirror_for(left), Mask::Rounded(pad as f32 * 0.6));
+                    self.draw(out, w, h, f, r, fit, mirror_for(left), Mask::Rounded(pad as f32 * 0.6), left);
                 }
                 if let Some(f) = frames.get(&right) {
                     // A portrait-ish card for the face, vertically centred.
                     let rh = ((rw as f32) * 1.25).min((hi - pad * 2) as f32) as i32;
                     let rr = Rect { x: pad * 2 + lw, y: (hi - rh) / 2, w: rw, h: rh };
                     shadow(out, w, h, rr, Mask::Rounded(pad as f32 * 0.6));
-                    self.draw(out, w, h, f, rr, fit_for(right), mirror_for(right), Mask::Rounded(pad as f32 * 0.6));
+                    self.draw(out, w, h, f, rr, fit_for(right), mirror_for(right), Mask::Rounded(pad as f32 * 0.6), right);
                 }
             }
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw(&mut self, out: &mut [u8], ow: u32, oh: u32, f: &Frame, rect: Rect, fit: Fit, mirror: bool, mask: Mask) {
+    fn draw(&mut self, out: &mut [u8], ow: u32, oh: u32, f: &Frame, rect: Rect, fit: Fit, mirror: bool, mask: Mask, role: Role) {
         if f.width == 0 || f.height == 0 || rect.w <= 0 || rect.h <= 0 {
             return;
         }
@@ -565,8 +730,9 @@ impl Painter {
             self.scratch.resize(need, 0);
             let Ok(src) = ImageRef::new(f.width, f.height, &f.data, PixelType::U8x4) else { return };
             let Ok(mut dimg) = Image::from_slice_u8(dw, dh, &mut self.scratch, PixelType::U8x4) else { return };
+            let filter = if role == Role::Link { FilterType::Lanczos3 } else { FilterType::Bilinear };
             let opts = ResizeOptions::new()
-                .resize_alg(ResizeAlg::Convolution(FilterType::Bilinear))
+                .resize_alg(ResizeAlg::Convolution(filter))
                 .use_alpha(false)
                 .crop(crop.0, crop.1, crop.2, crop.3);
             if self.resizer.resize(&src, &mut dimg, &opts).is_err() {
@@ -641,6 +807,30 @@ fn coverage(mask: Mask, x: f32, y: f32, w: f32, h: f32) -> f32 {
     }
 }
 
+fn overlay_outline(out: &mut [u8], width: u32, height: u32, overlay: Rect, mask: Mask) {
+    let scale = (width as f32 * 3.0 / 912.0).max(1.0);
+    let margin = scale.ceil() as i32;
+    let width = width as i32;
+    let outer_mask = match mask {
+        Mask::Rounded(radius) => Mask::Rounded(radius + scale),
+        other => other,
+    };
+    for y in (overlay.y - margin).max(0)..(overlay.y + overlay.h + margin).min(height as i32) {
+        for x in (overlay.x - margin).max(0)..(overlay.x + overlay.w + margin).min(width) {
+            let (lx, ly) = ((x - overlay.x) as f32 + 0.5, (y - overlay.y) as f32 + 0.5);
+            let (w, h) = (overlay.w as f32, overlay.h as f32);
+            if coverage(mask, lx, ly, w, h) >= 1.0 {
+                continue;
+            }
+            let alpha = 0.92 * coverage(outer_mask, lx + scale, ly + scale, w + 2.0 * scale, h + 2.0 * scale);
+            let start = ((y * width + x) * 4) as usize;
+            for channel in &mut out[start..start + 3] {
+                *channel = (*channel as f32 * (1.0 - alpha) + 255.0 * alpha).round() as u8;
+            }
+        }
+    }
+}
+
 /// A soft, low shadow under floating cards so they read against any screen.
 fn shadow(out: &mut [u8], ow: u32, oh: u32, r: Rect, mask: Mask) {
     let spread = (r.w.min(r.h) as f32 * 0.08).max(6.0);
@@ -678,26 +868,19 @@ fn shadow(out: &mut [u8], ow: u32, oh: u32, r: Rect, mask: Mask) {
 }
 
 /// Where each source lands in a layout, as fractions of the output
-/// (x, y, w, h) — used to draw the scene cards and the preview overlays.
-pub fn layout_boxes(layout: Layout, s: &MixSettings) -> Vec<(Role, [f32; 4], bool)> {
+/// (x, y, w, h) for the source indicators in the preview.
+pub fn layout_boxes(layout: Layout, overlay: Option<Overlay>, s: &MixSettings) -> Vec<(Role, [f32; 4], bool)> {
     let (w, h) = (1600.0f32, 900.0f32);
     let n = |x: f32, y: f32, bw: f32, bh: f32| [x / w, y / h, bw / w, bh / h];
     match layout {
         Layout::Full(r) => vec![(r, [0.0, 0.0, 1.0, 1.0], false)],
         Layout::Pip { main, pip } => {
-            let margin = w * 0.022;
-            let pw = w * s.pip_size.fraction();
-            let (pw, ph) = match s.pip_shape {
-                PipShape::Rounded => (pw, pw * 9.0 / 16.0),
-                PipShape::Circle => (pw * 0.75, pw * 0.75),
-            };
-            let (x, y) = match s.pip_corner {
-                Corner::TopLeft => (margin, margin),
-                Corner::TopRight => (w - pw - margin, margin),
-                Corner::BottomLeft => (margin, h - ph - margin),
-                Corner::BottomRight => (w - pw - margin, h - ph - margin),
-            };
-            vec![(main, [0.0, 0.0, 1.0, 1.0], false), (pip, n(x, y, pw, ph), s.pip_shape == PipShape::Circle)]
+            let overlay = s.shared_overlay.or(overlay).unwrap_or_else(|| Overlay::from_settings(s));
+            let r = overlay.rect(w as i32, h as i32);
+            vec![
+                (main, [0.0, 0.0, 1.0, 1.0], false),
+                (pip, n(r.x as f32, r.y as f32, r.w as f32, r.h as f32), overlay.shape == PipShape::Circle),
+            ]
         }
         Layout::Split { left, right } => {
             let pad = w * 0.025;
@@ -709,5 +892,46 @@ pub fn layout_boxes(layout: Layout, s: &MixSettings) -> Vec<(Role, [f32; 4], boo
                 (right, n(pad * 2.0 + lw, (h - rh) / 2.0, rw, rh), false),
             ]
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slide_fade_waits_for_new_content_and_finishes_at_full_opacity() {
+        let before = Arc::new(Frame::new(32, 32, vec![0; 32 * 32 * 4]));
+        let after = Frame::new(32, 32, vec![255; 32 * 32 * 4]);
+        let requested = Instant::now();
+        let mut fade = SlideFade { before: before.clone(), requested, started: None };
+        let first_new_frame = requested + Duration::from_millis(90);
+        assert_eq!(fade.progress(&before, requested), Some(0.0));
+        assert!(fade.started.is_none());
+        assert_eq!(fade.progress(&after, first_new_frame), Some(0.0));
+        let halfway = fade.progress(&after, first_new_frame + FADE / 2).unwrap();
+        assert!((halfway - 0.5).abs() < 0.001);
+        let mut pixel = [255; 4];
+        blend(&mut pixel, &[0; 4], halfway);
+        assert_eq!(pixel, [127; 4]);
+        assert_eq!(fade.progress(&after, first_new_frame + FADE), None);
+    }
+
+    #[test]
+    fn each_scene_uses_its_own_camera_geometry() {
+        let layout = Layout::Pip { main: Role::Link, pip: Role::Camera };
+        let settings = MixSettings::default();
+        let center = Overlay { x: 0.5, y: 0.5, width: 0.4, shape: PipShape::Circle };
+        let corner = Overlay { x: 1.0, y: 1.0, width: 0.2, shape: PipShape::Rounded };
+
+        let (_, first, circle) = layout_boxes(layout, Some(center), &settings)[1];
+        let (_, second, rounded) = layout_boxes(layout, Some(corner), &settings)[1];
+        assert!(circle);
+        assert!(!rounded);
+        assert!((first[0] + first[2] / 2.0 - 0.5).abs() < 0.001);
+        assert!((first[1] + first[3] / 2.0 - 0.5).abs() < 0.001);
+        assert!((second[0] + second[2] - 1.0).abs() < 0.001);
+        assert!((second[1] + second[3] - 1.0).abs() < 0.001);
+        assert!(second[2] < first[2]);
     }
 }

@@ -129,18 +129,15 @@ mod imp {
     }
 
     /// Screen-recording approval only applies after a relaunch.
-    pub fn relaunch() {
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(app) = exe.ancestors().find(|p| p.extension().is_some_and(|e| e == "app")) {
-                let _ = std::process::Command::new("/bin/sh")
-                    .arg("-c")
-                    .arg(format!("sleep 1; open -n \"{}\"", app.display()))
-                    .spawn();
-                std::process::exit(0);
-            }
-            let _ = std::process::Command::new(exe).spawn();
-            std::process::exit(0);
-        }
+    pub fn relaunch() -> bool {
+        let Ok(exe) = std::env::current_exe() else { return false };
+        let target = exe.ancestors().find(|path| path.extension().is_some_and(|ext| ext == "app"));
+        let mut command = std::process::Command::new("/bin/sh");
+        match target {
+            Some(app) => command.args(["-c", "sleep 1; exec /usr/bin/open -n \"$1\"", "studio-record"]).arg(app),
+            None => command.args(["-c", "sleep 1; exec \"$1\"", "studio-record"]).arg(exe),
+        };
+        command.spawn().is_ok()
     }
 }
 
@@ -171,11 +168,8 @@ mod imp {
         }
         let _ = k;
     }
-    pub fn relaunch() {
-        if let Ok(exe) = std::env::current_exe() {
-            let _ = std::process::Command::new(exe).spawn();
-            std::process::exit(0);
-        }
+    pub fn relaunch() -> bool {
+        std::env::current_exe().ok().is_some_and(|exe| std::process::Command::new(exe).spawn().is_ok())
     }
 }
 
@@ -202,4 +196,21 @@ pub fn wait_for(k: Kind, mut on_wait: impl FnMut(Status), stop: impl Fn() -> boo
         }
         std::thread::sleep(std::time::Duration::from_millis(400));
     }
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "ApplicationServices", kind = "framework")]
+extern "C" {
+    fn AXIsProcessTrusted() -> bool;
+}
+
+#[cfg(target_os = "macos")]
+pub fn accessibility_granted() -> bool {
+    unsafe { AXIsProcessTrusted() }
+}
+
+#[cfg(target_os = "macos")]
+pub fn open_accessibility_settings() {
+    let _ = std::process::Command::new("/usr/bin/open")
+        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility").spawn();
 }

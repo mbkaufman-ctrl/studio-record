@@ -185,15 +185,15 @@ pub fn encoder_label(enc: &str) -> &'static str {
     }
 }
 
-fn encoder_args(enc: &str, height: u32) -> Vec<String> {
-    let mbps = if height >= 1080 { 8 } else { 5 };
-    let b = format!("{mbps}M");
+fn encoder_args(enc: &str, height: u32, high_quality: bool) -> Vec<String> {
+    let mbps = if height >= 2160 { 28 } else if height >= 1080 { 8 } else { 5 };
+    let b = format!("{}M", if high_quality { mbps * 2 } else { mbps });
     let v: Vec<&str> = match enc {
         "h264_videotoolbox" => vec!["-c:v", enc, "-b:v", &b, "-realtime", "1", "-allow_sw", "1", "-profile:v", "high"],
         "h264_nvenc" => vec!["-c:v", enc, "-preset", "p4", "-b:v", &b],
         "h264_qsv" | "h264_amf" | "h264_mf" => vec!["-c:v", enc, "-b:v", &b],
-        "libx264" => vec!["-c:v", enc, "-preset", "veryfast", "-crf", "21", "-tune", "stillimage"],
-        _ => vec!["-c:v", "mpeg4", "-q:v", "4"],
+        "libx264" => vec!["-c:v", enc, "-preset", "veryfast", "-crf", if high_quality { "17" } else { "21" }, "-tune", "stillimage"],
+        _ => vec!["-c:v", "mpeg4", "-q:v", if high_quality { "2" } else { "4" }],
     };
     let mut v: Vec<String> = v.into_iter().map(String::from).collect();
     v.extend(["-pix_fmt", "yuv420p", "-g", "60"].map(String::from));
@@ -245,8 +245,20 @@ pub struct Recording {
     stop: Arc<AtomicBool>,
 }
 
+pub fn recording_stem(prefix: &str, timestamp: bool, now: chrono::DateTime<chrono::Local>) -> String {
+    let cleaned: String = prefix.trim().chars().map(|c| {
+        if c.is_control() || "/\\:*?\"<>|".contains(c) { '_' } else { c }
+    }).take(64).collect();
+    let cleaned = cleaned.trim_matches('.');
+    let prefix = if cleaned.trim().is_empty() { "StudioRecord" } else { cleaned };
+    if timestamp { format!("{prefix} {}", now.format("%Y-%m-%d %H.%M.%S%.3f")) } else { prefix.into() }
+}
+
 pub struct RecordRequest {
     pub ffmpeg: PathBuf,
+    pub high_quality: bool,
+    pub prefix: String,
+    pub timestamp: bool,
     pub encoder: String,
     pub folder: PathBuf,
     pub mic: Option<String>,
@@ -266,10 +278,24 @@ impl Recording {
 
     pub fn start(req: RecordRequest) -> Result<Recording, String> {
         std::fs::create_dir_all(&req.folder).map_err(|e| format!("Can't use the recordings folder: {e}"))?;
-        let stamp = chrono::Local::now().format("%Y-%m-%d at %H.%M.%S%.3f").to_string();
-        let base = format!("Lecture {stamp}");
-        let final_path = req.folder.join(format!("{base}.mp4"));
-        let video_tmp = req.folder.join(format!(".{base}.video.mkv"));
+        let stem = recording_stem(&req.prefix, req.timestamp, chrono::Local::now());
+        let (base, final_path, video_tmp) = (1..=100_000).find_map(|n| {
+            let base = if n == 1 { stem.clone() } else { format!("{stem} ({n})") };
+            let final_path = req.folder.join(format!("{base}.mp4"));
+            let video_tmp = req.folder.join(format!(".{base}.video.mkv"));
+            if final_path.exists() {
+                return None;
+            }
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&video_tmp) {
+                Ok(_) if final_path.exists() => {
+                    let _ = std::fs::remove_file(video_tmp);
+                    None
+                }
+                Ok(_) => Some(Ok((base, final_path, video_tmp))),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => None,
+                Err(error) => Some(Err(format!("Can't reserve an output file: {error}"))),
+            }
+        }).ok_or("Too many recordings have the same name.")??;
         let mic_tmp = req.folder.join(format!(".{base}.audio.wav"));
         let screen_tmp = req.folder.join(format!(".{base}.screen.wav"));
         let log_path = data_dir().join("last-recording.log");
@@ -281,7 +307,7 @@ impl Recording {
             .collect();
         args.push(format!("{}x{}", req.width, req.height));
         args.extend(["-r".into(), req.fps.to_string(), "-i".into(), "-".into()]);
-        args.extend(encoder_args(&req.encoder, req.height));
+        args.extend(encoder_args(&req.encoder, req.height, req.high_quality));
         args.push(video_tmp.to_string_lossy().into_owned());
 
         let log = std::fs::File::create(&log_path).ok();
@@ -290,7 +316,10 @@ impl Recording {
             .stdout(Stdio::null())
             .stderr(log.map(Stdio::from).unwrap_or_else(Stdio::null))
             .spawn()
-            .map_err(|e| format!("Couldn't start the recording engine: {e}"))?;
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&video_tmp);
+                format!("Couldn't start the recording engine: {e}")
+            })?;
         let mut stdin = child.stdin.take().ok_or("No pipe to the recording engine")?;
 
         let (tx, rx): (Sender<FrameRef>, Receiver<FrameRef>) = bounded(3);
@@ -305,7 +334,7 @@ impl Recording {
         let screen_audio = req.screen_audio.as_ref().map(|input| InputTrack::new(input.volume, Arc::new(AtomicBool::new(input.muted))));
         let mut audio = Vec::with_capacity(2);
         if let Some(track) = &microphone {
-            audio.push(recording_audio::microphone(req.mic, mic_tmp, t0, paused.clone(), paused_total.clone(), track.clone()));
+            audio.push(recording_audio::microphone(req.mic, Some(mic_tmp), t0, paused.clone(), paused_total.clone(), track.clone()));
         }
         if let Some((input, track)) = req.screen_audio.zip(screen_audio.as_ref()) {
             audio.push(recording_audio::screen(input.feed, screen_tmp, t0, paused.clone(), paused_total.clone(), track.clone()));
@@ -477,7 +506,7 @@ fn finalize(ffmpeg: &Path, video: &Path, audio: &[TrackFile], out: &Path) -> Res
     if !audio.is_empty() {
         cmd.args(["-c:v", "copy", "-c:a", "aac", "-b:a", "160k", "-shortest"]);
     }
-    cmd.args(["-movflags", "+faststart"]).arg(&partial);
+    cmd.arg(&partial);
     let o = hidden(&mut cmd).output().map_err(|e| e.to_string())?;
     if o.status.success() {
         std::fs::rename(&partial, out).map_err(|e| e.to_string())
@@ -489,6 +518,14 @@ fn finalize(ffmpeg: &Path, video: &Path, audio: &[TrackFile], out: &Path) -> Res
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recording_filename_cannot_escape_its_folder() {
+        let now = chrono::Local::now();
+        assert_eq!(super::recording_stem("..", false, now), "StudioRecord");
+        assert_eq!(super::recording_stem("../שיעור:א", false, now), "_שיעור_א");
+        assert!(super::recording_stem("Lesson", true, now).starts_with("Lesson "));
+    }
+
     use super::*;
 
     fn video_fixture(ffmpeg: &Path, dir: &Path) -> PathBuf {
