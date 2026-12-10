@@ -20,6 +20,23 @@ cp LICENSE-MIT LICENSE-APACHE assets/fonts/*-OFL.txt "$APP/Contents/Resources/Li
 # Optional: ship FFmpeg inside the app so recording works with no setup.
 if [ -n "$BUNDLE_FFMPEG" ] && [ -x "$BUNDLE_FFMPEG" ]; then cp "$BUNDLE_FFMPEG" "$APP/Contents/Resources/ffmpeg"; fi
 
+# Optional: in-app updates. SPARKLE_FRAMEWORK points at Sparkle.framework from
+# the official Sparkle release; SPARKLE_PUBLIC_ED_KEY is the base64 EdDSA
+# public key that every update must be signed with. Both are needed: the app
+# only starts its updater when the framework and the key are present.
+SPARKLE="$APP/Contents/Frameworks/Sparkle.framework"
+if [ -n "$SPARKLE_FRAMEWORK" ]; then
+  if [ -z "$SPARKLE_PUBLIC_ED_KEY" ]; then
+    echo "SPARKLE_FRAMEWORK needs SPARKLE_PUBLIC_ED_KEY" >&2
+    exit 1
+  fi
+  mkdir -p "$APP/Contents/Frameworks"
+  ditto "$SPARKLE_FRAMEWORK" "$SPARKLE"
+  # The XPC services exist for sandboxed apps; Studio Record isn't one.
+  rm -rf "$SPARKLE/Versions/B/XPCServices" "$SPARKLE/XPCServices"
+  /usr/libexec/PlistBuddy -c "Add :SUPublicEDKey string $SPARKLE_PUBLIC_ED_KEY" "$APP/Contents/Info.plist"
+fi
+
 if [ -z "$SIGN_IDENTITY" ]; then
   SIGN_IDENTITY=$(security find-identity -v -p codesigning 2>/dev/null | grep -m1 "Developer ID Application" | sed -E 's/.*"(.*)"/\1/')
 fi
@@ -28,6 +45,13 @@ if [ -z "$SIGN_IDENTITY" ]; then
 fi
 if [ -z "$SIGN_IDENTITY" ] && security find-identity -p codesigning | grep -q '"Studio Record Local Development"'; then
   SIGN_IDENTITY="Studio Record Local Development"
+fi
+# Sparkle's nested code is signed inside-out, each piece on its own and never
+# with the app's entitlements or --deep (sparkle-project.org/documentation/sandboxing).
+if [ -d "$SPARKLE" ]; then
+  for item in "$SPARKLE/Versions/B/Autoupdate" "$SPARKLE/Versions/B/Updater.app" "$SPARKLE"; do
+    codesign --force --options runtime "${SIGN_TIMESTAMP:---timestamp=none}" --sign "${SIGN_IDENTITY:--}" "$item"
+  done
 fi
 if [ "$SIGN_IDENTITY" = "Studio Record Local Development" ]; then
   /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier org.studiorecord.desktop.development" "$APP/Contents/Info.plist"

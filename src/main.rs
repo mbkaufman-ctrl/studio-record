@@ -23,6 +23,8 @@ mod recorder;
 mod recording_audio;
 mod selftest;
 mod theme;
+#[cfg(target_os = "macos")]
+mod updater;
 mod vcam;
 mod widgets;
 
