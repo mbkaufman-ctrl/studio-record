@@ -1,6 +1,8 @@
 # Releasing Studio Record
 
-Every push to `main` ships a release. Nobody edits a version number by hand.
+Every push to `main` ships a release, and every installed copy of Studio
+Record offers it as an update. Nobody edits a version number by hand, and nobody
+reinstalls.
 
 ```
 pull request ──► CI: build + test on a Mac (must pass)
@@ -8,11 +10,38 @@ pull request ──► CI: build + test on a Mac (must pass)
    merge to main
       │
       ▼
-Release workflow ──► test ──► version 0.3.<run> ──► build + sign (Developer ID)
-                 ──► notarize with Apple + staple ──► GitHub Release v0.3.<run>
+Release workflow ──► test ──► version 0.3.<run> ──► build with Sparkle + sign
+                 ──► notarize with Apple + staple ──► zip ──► EdDSA-sign the zip
+                 ──► GitHub Release v0.3.<run> + appcast.xml
+                                                  │
+Studio Record (every 4 hours, or Check for updates… in the menu bar)
+                 ──► reads releases/latest/download/appcast.xml
+                 ──► "A new version is available" ──► Install and Relaunch
 ```
 
 Changes that only touch Markdown files or `shots/` don't trigger a release.
+
+## How updates behave in the app
+
+- Studio Record checks every 4 hours. **Check for updates…** in the menu-bar
+  menu checks right away.
+- Updates come from [Sparkle](https://sparkle-project.org). Before installing,
+  Sparkle verifies the download against the EdDSA public key built into the
+  installed app, and the new app must carry a valid code signature.
+- **A lecture is never interrupted.** While recording, finishing a recording or
+  live, scheduled checks are skipped, so no update window appears on a shared
+  screen. An update the user has already accepted waits and installs once the
+  studio is idle, after settings are saved.
+- Only builds made by the release workflow include the updater. Development
+  builds and `cargo run` don't, so the menu item isn't shown there.
+
+### The first install
+
+Versions before the updater (v0.2.x, and development builds such as
+"Studio Record Development") can't update themselves. Install the first
+`v0.3.x` release once by hand. From then on every release arrives in the app.
+macOS asks again for camera, microphone and screen permission the first
+time, because the bundle differs from a development build.
 
 ## Versions
 
@@ -23,7 +52,7 @@ numbered `0.4.<run>`.
 
 ## One-time setup: signing secrets
 
-The release workflow needs five repository secrets. Add them under
+The release workflow needs six repository secrets. Add them under
 **Settings → Secrets and variables → Actions → New repository secret**. Forks
 never receive them, so a fork can't publish a signed build.
 
@@ -50,6 +79,30 @@ never receive them, so a fork can't publish a signed build.
    - `APPLE_API_KEY_ID`: the Key ID column
    - `APPLE_API_ISSUER_ID`: the Issuer ID shown above the list
 
+### 3. Sparkle update key → `SPARKLE_ED_PRIVATE_KEY`
+
+Every update is signed with this key, and every installed copy checks updates
+against its public half. **Keep a backup.** The workflow derives the public key
+from this secret on its own.
+
+1. Download `Sparkle-2.10.1.tar.xz` from
+   [Sparkle's releases](https://github.com/sparkle-project/Sparkle/releases/tag/2.10.1)
+   and extract it.
+2. Create the key. It's stored in your login keychain, which is your backup:
+   ```bash
+   ./bin/generate_keys
+   ```
+3. Export it, then put it on the clipboard and paste it as the secret value:
+   ```bash
+   ./bin/generate_keys -x sparkle-private-key.txt
+   pbcopy < sparkle-private-key.txt
+   ```
+4. Delete `sparkle-private-key.txt`.
+
+If this key is ever lost, installed copies still accept updates signed with the
+same Developer ID certificate. Sparkle accepts either check. Don't rotate the key
+casually, though.
+
 Or, from the repo folder with the GitHub CLI (each command prompts for the
 value or reads the file):
 
@@ -59,6 +112,7 @@ gh secret set MACOS_CERT_PASSWORD
 gh secret set APPLE_API_KEY_P8 < AuthKey_XXXXXXXXXX.p8
 gh secret set APPLE_API_KEY_ID
 gh secret set APPLE_API_ISSUER_ID
+gh secret set SPARKLE_ED_PRIVATE_KEY < sparkle-private-key.txt
 ```
 
 ## Re-running or releasing by hand
@@ -75,4 +129,11 @@ Open the failed run under **Actions**. The step that failed tells you where:
 | Test | A test broke. Fix it in a pull request. |
 | Import Developer ID certificate | Wrong `.p12` or password, or the certificate has expired. |
 | Notarize and staple | API key revoked, or Apple rejected the build. Read Apple's report with the submission ID from the log: `xcrun notarytool log <id> --key AuthKey_XXXXXXXXXX.p8 --key-id <key id> --issuer <issuer id>` |
-| Publish GitHub Release | A release with that version already exists. Start a new run to get a new number. Re-running an old run is refused once a newer release exists. |
+| Fetch Sparkle | Download failed or the checksum changed. Never skip the checksum. |
+| Derive the update public key | `SPARKLE_ED_PRIVATE_KEY` is missing or isn't a `generate_keys -x` export. |
+| Publish GitHub Release | A release with that version already exists. Start a new run to get a new number. Re-running an old run is refused once a newer release exists. A draft left over from a failed run can be deleted. |
+
+## Updating Sparkle
+
+Change `SPARKLE_VERSION` and `SPARKLE_SHA256` in `.github/workflows/release.yml`.
+The checksum is listed next to the asset on Sparkle's release page.

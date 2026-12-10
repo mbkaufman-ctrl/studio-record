@@ -595,6 +595,7 @@ static HE: &[(&str, &str)] = &[
     ("Next slide", "השקופית הבאה"),
     ("Studio", "סטודיו"),
     ("Open the studio window", "פתיחת חלון הסטודיו"),
+    ("Check for updates", "בדיקת עדכונים"),
     // Toasts & messages
     ("{} connected — ready in the iPad scenes.", "{} מחובר — מוכן בסצנות האייפד."),
     ("Install a virtual microphone first (BlackHole on Mac, VB-CABLE on Windows) — see Setup check.", "קודם צריך להתקין מיקרופון וירטואלי (BlackHole במק, VB-CABLE בווינדוס) — ראו בדיקת מוכנות."),

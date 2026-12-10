@@ -16,6 +16,7 @@ pub enum Action {
     CameraOverlay,
     Restore,
     Settings,
+    CheckForUpdates,
     Quit,
 }
 

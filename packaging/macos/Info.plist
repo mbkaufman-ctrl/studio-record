@@ -13,6 +13,11 @@
   <key>LSApplicationCategoryType</key><string>public.app-category.education</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key><true/>
+  <!-- Updates (Sparkle). SUPublicEDKey is added at build time; see RELEASING.md. -->
+  <key>SUFeedURL</key><string>https://github.com/mbkaufman-ctrl/studio-record/releases/latest/download/appcast.xml</string>
+  <key>SUEnableAutomaticChecks</key><true/>
+  <key>SUScheduledCheckInterval</key><integer>14400</integer>
+  <key>SUVerifyUpdateBeforeExtraction</key><true/>
   <key>NSCameraUsageDescription</key><string>Studio Record shows your camera in your lectures, recordings and calls.</string>
   <key>NSMicrophoneUsageDescription</key><string>Studio Record records your voice with your lectures.</string>
   <key>NSScreenCaptureUsageDescription</key><string>Studio Record captures the screen or window you select, and records its sound when Screen audio is enabled.</string>
