@@ -20,7 +20,9 @@ on:
       - ".github/workflows/ci.yml"
   workflow_dispatch:
 
-# One release at a time, in push order; never cancel a half-published release.
+# One release at a time; never cancel a half-published release. If several
+# pushes queue up, GitHub keeps only the newest waiting run. That's fine: main
+# only moves forward, so the newest build contains the skipped ones.
 concurrency:
   group: release
   cancel-in-progress: false
@@ -31,8 +33,9 @@ permissions:
 jobs:
   release:
     name: Build, sign, notarize, publish
-    # Forks (and anyone without the signing secrets) skip this job.
-    if: github.repository == 'mbkaufman-ctrl/studio-record'
+    # Only main is ever signed and published: forks, and manual runs started on
+    # another branch, skip this job.
+    if: github.repository == 'mbkaufman-ctrl/studio-record' && github.ref == 'refs/heads/main'
     runs-on: macos-15
     timeout-minutes: 60
     steps:
@@ -50,8 +53,18 @@ jobs:
 
       - name: Stamp version
         id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           version=$(scripts/ci-set-version.sh "$GITHUB_RUN_NUMBER")
+          # A re-run keeps its original run number. Never publish below the
+          # current latest release: installed copies would stop seeing updates.
+          latest=$(gh release view --json tagName --jq .tagName 2>/dev/null | sed 's/^v//' || true)
+          if [ -n "$latest" ] && [ "$latest" != "$version" ] \
+             && [ "$(printf '%s\n%s\n' "$latest" "$version" | sort -V | tail -1)" = "$latest" ]; then
+            echo "::error::v$version is older than the latest release v$latest. Start a new run (Actions → Release → Run workflow) instead of re-running this one."
+            exit 1
+          fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "Releasing $version" >> "$GITHUB_STEP_SUMMARY"
 

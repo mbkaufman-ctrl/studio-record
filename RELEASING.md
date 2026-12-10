@@ -74,5 +74,5 @@ Open the failed run under **Actions**. The step that failed tells you where:
 |---|---|
 | Test | A test broke. Fix it in a pull request. |
 | Import Developer ID certificate | Wrong `.p12` or password, or the certificate has expired. |
-| Notarize and staple | API key revoked, or Apple rejected the build. Run `xcrun notarytool log <id>` with the submission ID shown in the log. |
-| Publish GitHub Release | A release with that version already exists. Run the workflow again to get a new number. |
+| Notarize and staple | API key revoked, or Apple rejected the build. Read Apple's report with the submission ID from the log: `xcrun notarytool log <id> --key AuthKey_XXXXXXXXXX.p8 --key-id <key id> --issuer <issuer id>` |
+| Publish GitHub Release | A release with that version already exists. Start a new run to get a new number. Re-running an old run is refused once a newer release exists. |
