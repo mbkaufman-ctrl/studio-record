@@ -637,6 +637,7 @@ mod tests {
 
     #[test]
     fn hebrew_glyphs_read_from_the_right() {
+        let _language = i18n::test_lock();
         let ctx = egui::Context::default();
         theme::install_fonts(&ctx);
         ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -659,6 +660,7 @@ mod tests {
 
     #[test]
     fn language_menu_can_be_used_from_the_keyboard() {
+        let _language = i18n::test_lock();
         use egui::{ComboBox, Event, Key, Modifiers};
         use i18n::Lang;
 

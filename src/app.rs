@@ -5269,6 +5269,7 @@ mod scene_editor_tests {
 
     #[test]
     fn panel_order_and_clicks_match_the_design_twice() {
+        let _language = i18n::test_lock();
         let ctx = egui::Context::default();
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut app = StudioApp::new(&cc, Some(PathBuf::from("unused.png")));
@@ -5313,6 +5314,7 @@ mod scene_editor_tests {
 
     #[test]
     fn toolbar_captions_are_never_cut_off() {
+        let _language = i18n::test_lock();
         let ctx = egui::Context::default();
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut app = StudioApp::new(&cc, Some(PathBuf::from("unused.png")));
@@ -5348,6 +5350,7 @@ mod scene_editor_tests {
 
     #[test]
     fn docked_hebrew_panel_keeps_controls_inside_the_window() {
+        let _language = i18n::test_lock();
         let ctx = egui::Context::default();
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut app = StudioApp::new(&cc, Some(PathBuf::from("unused.png")));
@@ -5396,6 +5399,7 @@ mod scene_editor_tests {
 
     #[test]
     fn dragging_the_panel_handle_collapses_and_expands_the_controls() {
+        let _language = i18n::test_lock();
         let ctx = egui::Context::default();
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut app = StudioApp::new(&cc, Some(PathBuf::from("unused.png")));
@@ -5433,6 +5437,7 @@ mod scene_editor_tests {
 
     #[test]
     fn collapsing_scene_controls_keeps_preview_position_and_size() {
+        let _language = i18n::test_lock();
         let ctx = egui::Context::default();
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut app = StudioApp::new(&cc, Some(PathBuf::from("unused.png")));
@@ -5459,6 +5464,7 @@ mod scene_editor_tests {
 
     #[test]
     fn disabling_video_hides_only_the_overlay_in_shared_scenes() {
+        let _language = i18n::test_lock();
         let cc = eframe::CreationContext::_new_kittest(egui::Context::default());
         let mut app = StudioApp::new(&cc, Some(PathBuf::from("unused.png")));
         for (index, source) in [Role::Camera, Role::Screen, Role::Link].into_iter().enumerate() {
@@ -5477,6 +5483,7 @@ mod scene_editor_tests {
 
     #[test]
     fn saved_scene_appears_in_the_same_panel_for_all_three_layouts() {
+        let _language = i18n::test_lock();
         fn text_center(shapes: &[egui::epaint::ClippedShape], text: &str) -> Option<egui::Pos2> {
             shapes.iter().find_map(|shape| match &shape.shape {
                 egui::Shape::Text(label) if label.galley.text() == text => Some(label.pos + label.galley.size() / 2.0),
@@ -5527,6 +5534,7 @@ mod scene_editor_tests {
 
     #[test]
     fn scene_editor_keeps_drafts_separate_and_builds_the_three_scene_types() {
+        let _language = i18n::test_lock();
         let ctx = egui::Context::default();
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut app = StudioApp::new(&cc, Some(PathBuf::from("unused-test-screenshot.png")));
