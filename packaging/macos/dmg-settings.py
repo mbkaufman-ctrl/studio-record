@@ -9,7 +9,7 @@
 import os.path
 
 app = defines["app"]  # noqa: F821 (provided by dmgbuild)
-app_name = os.path.basename(app)
+app_name = os.path.basename(os.path.normpath(app))  # also for "….app/"
 
 format = "ULFO"  # LZFSE-compressed, read-only (macOS 10.11+)
 files = [app]
