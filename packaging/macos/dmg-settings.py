@@ -14,7 +14,9 @@ app_name = os.path.basename(app)
 format = "ULFO"  # LZFSE-compressed, read-only (macOS 10.11+)
 files = [app]
 symlinks = {"Applications": "/Applications"}
-hide_extensions = [app_name]  # "Studio Record", not "Studio Record.app"
+# No hide_extensions: it sets a Finder flag on the app bundle itself, which
+# breaks strict code-signature checks once the app is dragged to Applications.
+# Finder already hides ".app" by default.
 
 # Volume icon (the disk on the desktop), once the app has one.
 icon = defines.get("icon") or None  # noqa: F821
