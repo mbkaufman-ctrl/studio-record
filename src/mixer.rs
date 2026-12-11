@@ -730,7 +730,10 @@ impl Painter {
             self.scratch.resize(need, 0);
             let Ok(src) = ImageRef::new(f.width, f.height, &f.data, PixelType::U8x4) else { return };
             let Ok(mut dimg) = Image::from_slice_u8(dw, dh, &mut self.scratch, PixelType::U8x4) else { return };
-            let filter = if role == Role::Link { FilterType::Lanczos3 } else { FilterType::Bilinear };
+            let filter = match role {
+                Role::Link | Role::Screen | Role::Tablet => FilterType::Lanczos3,
+                Role::Camera => FilterType::CatmullRom,
+            };
             let opts = ResizeOptions::new()
                 .resize_alg(ResizeAlg::Convolution(filter))
                 .use_alpha(false)

@@ -506,7 +506,7 @@ impl SystemWindowPicker {
             let picker = SCContentSharingPicker::sharedPicker();
             let config = SCContentSharingPickerConfiguration::new();
             config.setAllowedPickerModes(SCContentSharingPickerMode::SingleWindow);
-            config.setAllowsChangingSelectedContent(false);
+            config.setAllowsChangingSelectedContent(true);
             let own_app = crate::permissions::bundle_id().unwrap_or_else(|| "org.studiorecord.desktop".into());
             let own_app = NSString::from_str(&own_app);
             let zoom = NSString::from_str("us.zoom.xos");
@@ -514,7 +514,7 @@ impl SystemWindowPicker {
             picker.setDefaultConfiguration(&config);
             picker.addObserver(ProtocolObject::from_ref(&*observer));
             picker.setActive(true);
-            picker.present();
+            picker.presentPickerUsingContentStyle(objc2_screen_capture_kit::SCShareableContentStyle::Window);
             Some(Self { picker, observer, result })
         }
     }
@@ -862,18 +862,6 @@ unsafe fn build_session(
         Input::Device(uid) => {
             let device = AVCaptureDevice::deviceWithUniqueID(&NSString::from_str(uid))
                 .ok_or_else(|| "This device is no longer connected.".to_string())?;
-            if kind == DeviceKind::Camera {
-                let preset = if ctx.opts.max_height >= 1080 {
-                    AVCaptureSessionPreset1920x1080
-                } else {
-                    AVCaptureSessionPreset1280x720
-                };
-                if session.canSetSessionPreset(preset) {
-                    session.setSessionPreset(preset);
-                } else if session.canSetSessionPreset(AVCaptureSessionPreset1280x720) {
-                    session.setSessionPreset(AVCaptureSessionPreset1280x720);
-                }
-            }
             let di = AVCaptureDeviceInput::deviceInputWithDevice_error(&device)
                 .map_err(|e| format!("Couldn't open: {}", e.localizedDescription()))?;
             Retained::into_super(di)
@@ -886,10 +874,15 @@ unsafe fn build_session(
             si.setMinFrameDuration(CMTime::new(1, ctx.opts.fps.max(1) as i32));
             // Scale at the source: no need to move 5K pixels to make 1080p.
             let px = CGDisplayPixelsWide(*id).max(1) as f64;
-            let backing = px * 2.0; // retina displays report points; assume 2x worst case
+            let backing = CGDisplayCopyDisplayMode(*id);
+            let pixels = if backing.is_null() { px } else {
+                let width = CGDisplayModeGetPixelWidth(backing) as f64;
+                CGDisplayModeRelease(backing);
+                width.max(px)
+            };
             let want = ctx.opts.max_width as f64;
-            let factor = (want / backing).clamp(0.25, 1.0);
-            si.setScaleFactor(factor.max(want / (px * 2.0)).min(1.0));
+            let factor = (want / pixels).clamp(0.01, 1.0);
+            si.setScaleFactor(factor);
             Retained::into_super(si)
         }
     };
@@ -923,6 +916,15 @@ unsafe fn build_session(
         return Err("Couldn't attach to this device.".into());
     }
     session.addOutput(&output);
+    if kind == DeviceKind::Camera {
+        for (height, preset) in [(2160, objc2_av_foundation::AVCaptureSessionPreset3840x2160),
+            (1080, AVCaptureSessionPreset1920x1080), (720, AVCaptureSessionPreset1280x720)] {
+            if ctx.opts.max_height >= height && session.canSetSessionPreset(preset) {
+                session.setSessionPreset(preset);
+                break;
+            }
+        }
+    }
     session.commitConfiguration();
     Ok((session, delegate, queue))
 }
