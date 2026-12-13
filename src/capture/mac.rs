@@ -663,20 +663,40 @@ struct SckSource {
 // capture worker that owns and operates the SCStream.
 unsafe impl Send for SckSource {}
 
+/// Everything the computer plays, for the recording: only Studio Record's
+/// own sound is left out.
 pub fn open_system_audio(display: &DeviceInfo, feed: ScreenAudioFeed) -> CaptureHandle {
+    open_audio(display, feed, AudioFor::Recording)
+}
+
+/// Everything the computer plays, for the call: also leaves out the call app
+/// (`call`, the app listening to the call microphone) and Zoom, so the
+/// participants never hear themselves come back.
+pub fn open_call_audio(display: &DeviceInfo, feed: ScreenAudioFeed, call: Option<crate::call_app::Listener>) -> CaptureHandle {
+    open_audio(display, feed, AudioFor::Call(call))
+}
+
+enum AudioFor {
+    Recording,
+    Call(Option<crate::call_app::Listener>),
+}
+
+fn open_audio(display: &DeviceInfo, feed: ScreenAudioFeed, purpose: AudioFor) -> CaptureHandle {
     let options = CaptureOptions { max_width: 2, max_height: 2, fps: 1, screen_audio: Some(feed) };
-    super::open_with(display, options, |ctx| {
-        if let Err(error) = run_sck_mode(&ctx, Target::Display(unsafe { CGMainDisplayID() }), true) {
+    super::open_with(display, options, move |ctx| {
+        if let Err(error) = run_sck_mode(&ctx, Target::Display(unsafe { CGMainDisplayID() }), Some(&purpose)) {
             ctx.set(SourceState::Error(error));
         }
     })
 }
 
 fn run_sck(ctx: &CaptureCtx, target: Target) -> Result<(), String> {
-    run_sck_mode(ctx, target, false)
+    run_sck_mode(ctx, target, None)
 }
 
-fn run_sck_mode(ctx: &CaptureCtx, target: Target, audio_only: bool) -> Result<(), String> {
+/// `audio` is set for an audio-only stream and says who the sound is for.
+fn run_sck_mode(ctx: &CaptureCtx, target: Target, audio: Option<&AudioFor>) -> Result<(), String> {
+    let audio_only = audio.is_some();
     let content = shareable_content()?;
     let me = std::process::id() as i32;
     let source = autoreleasepool(|_| unsafe {
@@ -689,11 +709,27 @@ fn run_sck_mode(ctx: &CaptureCtx, target: Target, audio_only: bool) -> Result<()
             Target::Display(id) => {
                 let d = content.displays().iter().find(|d| d.displayID() == id).ok_or("This display is no longer available.")?;
                 // Leave Studio Record's own windows out of the picture (no
-                // hall of mirrors, the control panel stays private). Exclude
-                // the Zoom call when sharing audio to avoid returning its sound.
-                let mine: Vec<Retained<objc2_screen_capture_kit::SCRunningApplication>> =
-                    content.applications().iter().filter(|a| a.processID() == me || (ctx.opts.screen_audio.is_some() && is_zoom(a))).collect();
-                let mine_refs: Vec<&objc2_screen_capture_kit::SCRunningApplication> = mine.iter().map(|a| &**a).collect();
+                // hall of mirrors, the control panel stays private). For the
+                // call, leave the call app out too, so its sound isn't
+                // returned to it.
+                let running: Vec<Retained<objc2_screen_capture_kit::SCRunningApplication>> = content.applications().iter().collect();
+                let call: Vec<usize> = match audio {
+                    Some(AudioFor::Call(Some(listener))) => {
+                        let apps: Vec<crate::call_app::RunningApp> = running.iter().map(|app| crate::call_app::RunningApp {
+                            pid: app.processID(),
+                            bundle: app.bundleIdentifier().to_string(),
+                            name: app.applicationName().to_string(),
+                        }).collect();
+                        crate::call_app::family(&apps, listener)
+                    }
+                    _ => Vec::new(),
+                };
+                let for_call = matches!(audio, Some(AudioFor::Call(_)));
+                let mine: Vec<Retained<objc2_screen_capture_kit::SCRunningApplication>> = running.iter().enumerate()
+                    .filter(|(index, a)| a.processID() == me || for_call && (is_zoom(a) || call.contains(index)))
+                    .map(|(_, a)| a.clone())
+                    .collect();
+        let mine_refs: Vec<&objc2_screen_capture_kit::SCRunningApplication> = mine.iter().map(|a| &**a).collect();
                 let apps = NSArray::from_slice(&mine_refs);
                 let none: Retained<NSArray<objc2_screen_capture_kit::SCWindow>> = NSArray::new();
                 let f = SCContentFilter::initWithDisplay_excludingApplications_exceptingWindows(SCContentFilter::alloc(), &d, &apps, &none);
