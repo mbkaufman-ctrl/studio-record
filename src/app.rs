@@ -1531,6 +1531,22 @@ impl eframe::App for StudioApp {
             self.screenshot_step(&ctx);
             return;
         }
+        // Developer check: STUDIO_RECORD_TEST_SETTINGS=<tab> renders that settings tab
+        // in the screenshot instead of the studio.
+        if let Some(tab) = self.shot.as_ref().and(std::env::var("STUDIO_RECORD_TEST_SETTINGS").ok()) {
+            self.settings_tab = tab.parse::<usize>().unwrap_or(0).min(SETTINGS_TABS.len() - 1);
+            if std::env::var("STUDIO_RECORD_TEST_HEBREW").is_ok() {
+                i18n::set(i18n::Lang::He);
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(640.0, 560.0)));
+            #[cfg(target_os = "macos")]
+            preference_title_bar(ui, &t, SETTINGS_TABS[self.settings_tab].0);
+            egui::CentralPanel::no_frame()
+                .frame(egui::Frame::new().fill(if t.dark { t.bg_base } else { Color32::from_rgb(243, 243, 245) }))
+                .show(ui, |ui| self.sidebar(ui, &t));
+            self.screenshot_step(&ctx);
+            return;
+        }
         ui.painter().rect_filled(ui.max_rect(), 0.0, t.bg_base);
         self.sync_devices();
         self.poll(&ctx);
@@ -2542,7 +2558,7 @@ impl StudioApp {
                 let status = self.perm(kind);
                 preference_permission(ui, t, (icon, color, title, detail), status == PermStatus::Granted, |ui| {
                     let label = if status == PermStatus::NotAsked || kind == PermKind::Screen && !self.screen_requested { "Allow" } else { "Open System Settings" };
-                    if widgets::button(ui, t, Variant::Outline, None, label, None, Some(142.0), 24.0).clicked() {
+                    if widgets::button(ui, t, Variant::Outline, None, label, None, Some(PERMISSION_BUTTON_WIDTH), 24.0).clicked() {
                         let ctx = ui.ctx().clone();
                         let first_screen_request = kind == PermKind::Screen && !self.screen_requested;
                         if first_screen_request { self.screen_requested = true; }
@@ -2562,7 +2578,7 @@ impl StudioApp {
             };
             preference_permission(ui, t, (Icon::Live, Color32::from_rgb(10, 132, 255), "Virtual camera extension",
                 &camera_detail), camera_for_calls, |ui| {
-                if widgets::button(ui, t, Variant::Outline, None, "Get driver", None, Some(142.0), 24.0).clicked() {
+                if widgets::button(ui, t, Variant::Outline, None, "Get driver", None, Some(PERMISSION_BUTTON_WIDTH), 24.0).clicked() {
                     let _ = open::that(if cfg!(target_os = "linux") { "https://github.com/umlaeute/v4l2loopback#install" }
                         else { "https://obsproject.com/download" });
                 }
@@ -2571,7 +2587,7 @@ impl StudioApp {
             preference_permission(ui, t, (Icon::Accessibility, Color32::from_rgb(94, 92, 230), "Accessibility",
                 "Previous and next in the shared window"), accessibility, |ui| {
                 #[cfg(target_os = "macos")]
-                if widgets::button(ui, t, Variant::Outline, None, "Open System Settings", None, Some(142.0), 24.0).clicked() {
+                if widgets::button(ui, t, Variant::Outline, None, "Open System Settings", None, Some(PERMISSION_BUTTON_WIDTH), 24.0).clicked() {
                     permissions::open_accessibility_settings();
                 }
             });
@@ -2586,7 +2602,7 @@ impl StudioApp {
                 };
                 preference_permission(ui, t, (Icon::Mic, Color32::from_rgb(10, 132, 255), "Virtual microphone",
                     &audio_detail), installed, |ui| {
-                    if widgets::button(ui, t, Variant::Outline, None, "Download BlackHole", None, Some(142.0), 24.0).clicked() {
+                    if widgets::button(ui, t, Variant::Outline, None, "Download BlackHole", None, Some(PERMISSION_BUTTON_WIDTH), 24.0).clicked() {
                         let _ = open::that("https://existential.audio/blackhole/");
                     }
                 });
@@ -3646,14 +3662,14 @@ impl StudioApp {
                 widgets::label(ui, widgets::Txt::new("Destination folder"));
                 ui.with_layout(widgets::end(Align::Center), |ui| {
                     #[cfg(target_os = "macos")]
-                    if widgets::button(ui, t, Variant::Outline, None, "Choose recordings folder", None, Some(132.0), 24.0).clicked() {
+                    if widgets::button(ui, t, Variant::Outline, None, "Choose recordings folder", None, None, 24.0).clicked() {
                         if let Some(folder) = choose_recordings_folder() {
                             self.s.folder = Some(folder);
                         }
                     }
                     #[cfg(not(target_os = "macos"))]
                     {
-                        if widgets::button(ui, t, Variant::Outline, None, "Choose recordings folder", None, Some(132.0), 24.0).clicked() {
+                        if widgets::button(ui, t, Variant::Outline, None, "Choose recordings folder", None, None, 24.0).clicked() {
                             let path = PathBuf::from(self.folder_input.trim());
                             if path.is_absolute() {
                                 self.s.folder = Some(path);
@@ -3775,6 +3791,7 @@ impl StudioApp {
         self.selected_scene_row = self.selected_scene_row.min(self.s.scenes.len().saturating_sub(1));
         widgets::caption(ui, t, "Scenes in the panel");
         let can_remove = self.s.scenes.len() > 1;
+        let scene_count = self.s.scenes.len();
         preference_group(ui, |ui| {
             for (index, scene) in self.s.scenes.iter_mut().enumerate() {
                 let (label, icon) = scene_label(scene);
@@ -3792,7 +3809,7 @@ impl StudioApp {
                             editor = SceneEditor::Edit { index: Some(index), draft: Scene { overlay: self.s.mix.shared_overlay.or(scene.overlay), ..scene.clone() } };
                         }
                         let rename = ui.add(egui::TextEdit::singleline(&mut scene.name)
-                            .desired_width((ui.available_width() - 320.0).clamp(75.0, 215.0))
+                            .desired_width((ui.available_width() - 410.0).clamp(75.0, 215.0))
                             .align(if i18n::rtl() { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER }));
                         if rename.changed() {
                             changed = true;
@@ -3809,7 +3826,7 @@ impl StudioApp {
                                 SceneKind::Link => 2,
                             };
                             if let Some(mode) = widgets::preference_segments(ui, t, &format!("scene-mode-{index}"),
-                                &["Camera", "Window sharing", "Link"], selection, 204.0).filter(|mode| *mode != selection)
+                                &["Camera", "Window sharing", "Link"], selection, 300.0).filter(|mode| *mode != selection)
                             {
                                 SceneKind::ALL[mode].apply_to(scene);
                                 self.selected_scene_row = index;
@@ -3821,14 +3838,23 @@ impl StudioApp {
                         }
                         ui.add_space(6.0);
                         if ui.add_enabled_ui(can_remove, |ui| {
-                            widgets::button(ui, t, Variant::Ghost, None, "×", None, Some(22.0), 22.0)
-                                .on_hover_tr("Remove scene").accessible_name(tr("Remove scene"))
+                            let (area, response) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+                            let response = response.on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_tr("Remove scene").accessible_name(tr("Remove scene"));
+                            if response.hovered() && ui.is_enabled() {
+                                ui.painter().rect_filled(area, 6, t.hover_tint);
+                            }
+                            let color = if ui.is_enabled() { t.text_secondary } else { t.text_tertiary };
+                            icons::paint(ui.painter(), Rect::from_center_size(area.center(), vec2(12.0, 12.0)), Icon::Close, color);
+                            response
                         }).inner.clicked() {
                             self.selected_scene_row = index;
                             remove = true;
                         }
                     });
-                    preference_divider(ui);
+                    if index + 1 < scene_count {
+                        preference_divider(ui);
+                    }
                 });
             }
         });
@@ -4831,6 +4857,9 @@ fn scene_preview(ui: &mut Ui, t: &Tokens, scene: &Scene, settings: &MixSettings)
         icons::paint(p, Rect::from_center_size(area.center(), vec2(icon_size, icon_size)), icon, t.text_secondary);
     }
 }
+
+/// Every permission action button has this width, so the column lines up.
+const PERMISSION_BUTTON_WIDTH: f32 = 172.0;
 
 const SETTINGS_TABS: [(&str, Icon); 6] = [
     ("Record", Icon::RecordOutline), ("Scenes", Icon::Window), ("Standby", Icon::Pause),

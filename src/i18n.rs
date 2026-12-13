@@ -224,7 +224,7 @@ static HE: &[(&str, &str)] = &[
     ("Restore file naming defaults", "שחזר ברירת מחדל לשם הקובץ"),
     ("Accessibility", "נגישות"),
     ("Navigate the shared window", "ניווט הקודם והבא בחלון המשותף"),
-    ("Open System Settings", "פתח הגדרות מערכת…"),
+    ("Open System Settings", "פתח הגדרות מערכת"),
     ("All permissions granted", "כל ההרשאות ניתנו"),
     ("{} of 5 permissions granted", "{} מתוך 5 הרשאות ניתנו"),
     ("Allow Accessibility to navigate the shared window.", "יש לאשר נגישות כדי לנווט בחלון המשותף."),
