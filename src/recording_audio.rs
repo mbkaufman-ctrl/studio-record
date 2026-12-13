@@ -513,10 +513,10 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "macos")]
-    #[ignore = "captures the default microphone for two minutes and checks the final ten seconds"]
+    #[ignore = "captures a microphone for two minutes and checks the final ten seconds; set STUDIO_TEST_MIC to its name if the default input is virtual"]
     fn microphone_delivers_samples_after_ninety_seconds() {
         let path = std::env::temp_dir().join(format!("studio-mic-long-{}.wav", std::process::id()));
-        let capture = microphone(None, Some(path.clone()), Instant::now(), Arc::default(),
+        let capture = microphone(std::env::var("STUDIO_TEST_MIC").ok(), Some(path.clone()), Instant::now(), Arc::default(),
             Arc::default(), InputTrack::new(100, Arc::default()));
         std::thread::sleep(Duration::from_secs(120));
         let file = capture.finish().expect("microphone did not produce a track");
