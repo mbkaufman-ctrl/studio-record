@@ -355,6 +355,7 @@ static HE: &[(&str, &str)] = &[
     ("Lock", "נעילה"),
     ("Locked", "נעול"),
     ("Double-click to unlock the panel", "לחיצה כפולה לשחרור הנעילה"),
+    ("Less compression, larger files at the same resolution.", "פחות דחיסה וקבצים גדולים יותר באותה רזולוציה."),
     ("High-quality recording", "הקלטה באיכות גבוהה"),
     ("Choose recordings folder", "בחר תיקיית יעד…"),
     ("Preview", "תצוגה מקדימה"),
