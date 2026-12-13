@@ -82,7 +82,7 @@ impl InputTrack {
         self.level
             .store(peak.max(self.level() * 0.9).to_bits(), Relaxed);
         let mut state = self.state.lock();
-        if matches!(*state, InputState::Waiting) {
+        if !matches!(*state, InputState::Receiving) {
             *state = InputState::Receiving;
         }
         Ok(())
@@ -249,56 +249,95 @@ pub fn microphone(
         let rate = config.sample_rate();
         let writer = Arc::new(Mutex::new(path.as_deref().map(|path| wav_writer(path, channels, rate)).transpose()?));
         let first = Arc::new(Mutex::new(None));
-        let (sink, first_sample, report) = (writer.clone(), first.clone(), track.clone());
-        let stop_on_write_error = stop.clone();
-        let push = move |samples: &mut dyn ExactSizeIterator<Item = f32>| {
-            if paused.load(Relaxed) || stop_on_write_error.load(Relaxed) || samples.len() == 0 {
-                return;
-            }
-            let buffer_length =
-                Duration::from_secs_f64(samples.len() as f64 / (channels as f64 * rate as f64));
-            let start = Instant::now().checked_sub(buffer_length).unwrap_or(t0);
-            first_sample
-                .lock()
-                .get_or_insert_with(|| record_position(t0, start, &pauses));
-            if let Err(error) = report.write(sink.lock().as_mut(), samples) {
-                report.fail(error);
-                stop_on_write_error.store(true, Relaxed);
-            }
-        };
-        let stop_on_input_error = stop.clone();
-        let on_error = move |error: cpal::Error| {
-            track.fail(error.to_string());
-            stop_on_input_error.store(true, Relaxed);
-        };
-        macro_rules! input {
-            ($sample:ty) => {
-                device.build_input_stream::<$sample, _, _>(
-                    config.config(),
-                    move |data: &[$sample], _| {
-                        push(&mut data.iter().copied().map(f32::from_sample))
-                    },
-                    on_error,
-                    None,
-                )
-            };
-        }
-        let stream = match config.sample_format() {
-            cpal::SampleFormat::F32 => input!(f32),
-            cpal::SampleFormat::F64 => input!(f64),
-            cpal::SampleFormat::I16 => input!(i16),
-            cpal::SampleFormat::I24 => input!(cpal::I24),
-            cpal::SampleFormat::I32 => input!(i32),
-            cpal::SampleFormat::U16 => input!(u16),
-            cpal::SampleFormat::U32 => input!(u32),
-            format => return Err(format!("Unsupported microphone format {format:?}")),
-        }
-        .map_err(|error| error.to_string())?;
-        stream.play().map_err(|error| error.to_string())?;
         while !stop.load(Relaxed) {
-            std::thread::sleep(Duration::from_millis(20));
+            let (sink, first_sample, report) = (writer.clone(), first.clone(), track.clone());
+            let last_callback = Arc::new(Mutex::new(Instant::now()));
+            let heartbeat = last_callback.clone();
+            let restart = Arc::new(AtomicBool::new(false));
+            let mut align = true;
+            let paused = paused.clone();
+            let pauses = pauses.clone();
+            let stop_on_write_error = stop.clone();
+            let mut push = move |samples: &mut dyn ExactSizeIterator<Item = f32>| {
+                *heartbeat.lock() = Instant::now();
+                if paused.load(Relaxed) || stop_on_write_error.load(Relaxed) || samples.len() == 0 {
+                    return;
+                }
+                let buffer_length =
+                    Duration::from_secs_f64(samples.len() as f64 / (channels as f64 * rate as f64));
+                let start = Instant::now().checked_sub(buffer_length).unwrap_or(t0);
+                let position = record_position(t0, start, &pauses);
+                let offset = *first_sample.lock().get_or_insert(position);
+                let mut output = sink.lock();
+                if align {
+                    align = false;
+                    if let Some(wav) = output.as_mut() {
+                        let target = (position.saturating_sub(offset).as_secs_f64() * rate as f64) as u64;
+                        let missing = target.saturating_sub(u64::from(wav.duration()));
+                        for _ in 0..missing * u64::from(channels) {
+                            if let Err(error) = wav.write_sample(0.0f32) {
+                                report.fail(error.to_string());
+                                stop_on_write_error.store(true, Relaxed);
+                                return;
+                            }
+                        }
+                    }
+                }
+                if let Err(error) = report.write(output.as_mut(), samples) {
+                    report.fail(error);
+                    stop_on_write_error.store(true, Relaxed);
+                }
+            };
+            let restart_on_error = restart.clone();
+            let status = track.clone();
+            let on_error = move |error: cpal::Error| {
+                // Core Audio reports a missed processing deadline even if the next buffer arrives normally.
+                if error.kind() == cpal::ErrorKind::Xrun {
+                    return;
+                }
+                status.fail(error.to_string());
+                restart_on_error.store(true, Relaxed);
+            };
+            macro_rules! input {
+                ($sample:ty) => {
+                    device.build_input_stream::<$sample, _, _>(
+                        config.config(),
+                        move |data: &[$sample], _| {
+                            push(&mut data.iter().copied().map(f32::from_sample))
+                        },
+                        on_error,
+                        None,
+                    )
+                };
+            }
+            let stream = match config.sample_format() {
+                cpal::SampleFormat::F32 => input!(f32),
+                cpal::SampleFormat::F64 => input!(f64),
+                cpal::SampleFormat::I16 => input!(i16),
+                cpal::SampleFormat::I24 => input!(cpal::I24),
+                cpal::SampleFormat::I32 => input!(i32),
+                cpal::SampleFormat::U16 => input!(u16),
+                cpal::SampleFormat::U32 => input!(u32),
+                format => return Err(format!("Unsupported microphone format {format:?}")),
+            };
+            match stream {
+                Ok(stream) => match stream.play() {
+                    Ok(()) => {
+                        while !stop.load(Relaxed) && !restart.load(Relaxed)
+                            && last_callback.lock().elapsed() < Duration::from_secs(3)
+                        {
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                    }
+                    Err(error) => track.fail(error.to_string()),
+                },
+                Err(error) => track.fail(error.to_string()),
+            }
+            if !stop.load(Relaxed) {
+                track.fail("Microphone interrupted. Reconnecting.".into());
+                std::thread::sleep(Duration::from_millis(250));
+            }
         }
-        drop(stream);
         if let Some(writer) = writer.lock().take() {
             writer.finalize().map_err(|error| error.to_string())?;
         }
@@ -377,6 +416,26 @@ pub fn screen(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    #[ignore = "captures the default microphone for two minutes and checks the final ten seconds"]
+    fn microphone_delivers_samples_after_ninety_seconds() {
+        let path = std::env::temp_dir().join(format!("studio-mic-long-{}.wav", std::process::id()));
+        let capture = microphone(None, Some(path.clone()), Instant::now(), Arc::default(),
+            Arc::default(), InputTrack::new(100, Arc::default()));
+        std::thread::sleep(Duration::from_secs(120));
+        let file = capture.finish().expect("microphone did not produce a track");
+        let mut reader = hound::WavReader::open(&file.path).unwrap();
+        let rate = reader.spec().sample_rate;
+        let frames = reader.duration();
+        let start = reader.seek(rate * 110);
+        let audible = start.is_ok() && reader.samples::<f32>().any(|v| v.is_ok_and(|s| s.abs() > 0.0001));
+        drop(reader);
+        std::fs::remove_file(path).unwrap();
+        assert!(frames >= 118 * rate, "only {frames} microphone frames at {rate} Hz");
+        assert!(audible, "no microphone signal in the last ten seconds");
+    }
 
     #[test]
     fn mix_controls_affect_only_the_selected_input() {
