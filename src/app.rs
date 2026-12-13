@@ -1535,10 +1535,14 @@ impl eframe::App for StudioApp {
         // in the screenshot instead of the studio.
         if let Some(tab) = self.shot.as_ref().and(std::env::var("STUDIO_RECORD_TEST_SETTINGS").ok()) {
             self.settings_tab = tab.parse::<usize>().unwrap_or(0).min(SETTINGS_TABS.len() - 1);
+            if std::env::var("STUDIO_RECORD_TEST_DARK").is_ok() {
+                ctx.set_theme(egui::ThemePreference::Dark);
+            }
             if std::env::var("STUDIO_RECORD_TEST_HEBREW").is_ok() {
                 i18n::set(i18n::Lang::He);
             }
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(640.0, 560.0)));
+            let tall = std::env::var("STUDIO_RECORD_TEST_HEIGHT").ok().and_then(|v| v.parse().ok()).unwrap_or(560.0);
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(640.0, tall)));
             #[cfg(target_os = "macos")]
             preference_title_bar(ui, &t, SETTINGS_TABS[self.settings_tab].0);
             egui::CentralPanel::no_frame()
@@ -2476,8 +2480,12 @@ impl StudioApp {
             });
         });
         preference_divider(ui);
-        egui::ScrollArea::vertical().id_salt(("settings-content", self.settings_tab))
-            .auto_shrink([false, false]).show(ui, |ui| egui::Frame::new().inner_margin(egui::Margin::symmetric(18, 16)).show(ui, |ui| {
+        let mut scroll = egui::ScrollArea::vertical().id_salt(("settings-content", self.settings_tab))
+            .auto_shrink([false, false]);
+        if let Some(offset) = self.shot.as_ref().and(std::env::var("STUDIO_RECORD_TEST_SCROLL").ok()).and_then(|v| v.parse().ok()) {
+            scroll = scroll.vertical_scroll_offset(offset);
+        }
+        scroll.show(ui, |ui| egui::Frame::new().inner_margin(egui::Margin::symmetric(18, 16)).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 6.0;
             ui.visuals_mut().override_text_color = Some(t.text_primary);
@@ -2510,25 +2518,26 @@ impl StudioApp {
         ui.add_space(S8);
         self.look_card(ui, t);
         ui.add_space(6.0);
-        widgets::caption(ui, t, "Output and audio");
-        preference_group(ui, |ui| {
-            self.output_card(ui, t);
-            if self.s.folder.is_some() && ui.button(widgets::Txt::new("Use default folder")).clicked() {
-                self.s.folder = None;
-            }
-        });
+        self.recording_audio_ui(ui, t);
+        ui.add_space(S8);
+        self.output_card(ui, t);
         ui.add_space(S8);
         widgets::caption(ui, t, "Sources");
         preference_group(ui, |ui| {
-            for role in Role::DEVICES {
+            for (index, role) in Role::DEVICES.into_iter().enumerate() {
+                if index > 0 {
+                    preference_divider(ui);
+                }
                 self.source_card(ui, t, role);
             }
+            preference_divider(ui);
             if cfg!(target_os = "macos") {
                 self.link_card(ui, t);
             } else {
                 self.source_card(ui, t, Role::Link);
             }
         });
+        ui.add_space(S8);
     }
 
     fn permissions_settings(&mut self, ui: &mut Ui, t: &Tokens) {
@@ -2830,67 +2839,59 @@ impl StudioApp {
             }
             _ => (String::new(), String::new(), 0.0, None, false),
         };
-        widgets::card(ui, t, |ui| {
-            widgets::row(ui, |ui| {
-                let (r, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
-                ui.painter().rect(r, CornerRadius::same(R_SM + 2), t.bg_inset, Stroke::new(1.0, t.border_subtle), StrokeKind::Inside);
-                icons::paint(ui.painter(), Rect::from_center_size(r.center(), vec2(18.0, 18.0)), Icon::Link, t.text_primary);
-                ui.add_space(S4);
-                widgets::col(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    widgets::label(ui, widgets::Txt::new("Link").font(font_medium(14.0)).color(t.text_primary));
-                    let (dot, text, pulse) = if url.is_empty() {
-                        (t.text_tertiary, "No link loaded".to_string(), false)
-                    } else if loading && live.is_none() {
-                        (t.warning, "Opening the page…".to_string(), true)
-                    } else if let Some((w, h)) = live {
-                        (t.success, trf("Live  ·  {}×{}  ·  {} fps", &[&w, &h, &format!("{fps:.0}")]), false)
-                    } else {
-                        (t.warning, "Waiting for the page…".to_string(), true)
-                    };
-                    widgets::row(ui, |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        widgets::status_dot(ui, dot, pulse);
-                        widgets::label(ui, widgets::Txt::new(text).font(font(12.0)).color(t.text_secondary));
-                    });
-                });
-            });
-            if !url.is_empty() {
-                let shown_title = if title.is_empty() { url.clone() } else { title };
-                ui.add(egui::Label::new(widgets::Txt::new(short_url(&shown_title, 48)).font(font_medium(13.0)).color(t.text_primary)).truncate());
-                ui.add(egui::Label::new(widgets::Txt::new(short_url(&url, 60)).font(mono(11.0)).color(t.text_tertiary)).truncate());
-                let shown = self.link.as_ref().is_some_and(|l| l.shown());
-                let label = if shown { "Hide the page window" } else { "Show page to click or sign in" };
-                if widgets::button(ui, t, Variant::Outline, Some(Icon::Window), label, None, Some(ui.available_width()), 32.0).clicked() {
-                    if let Some(l) = &mut self.link {
-                        l.set_shown(!shown);
+        let (dot, text) = if url.is_empty() {
+            (t.text_tertiary, tr("No link loaded").into_owned())
+        } else if loading && live.is_none() {
+            (t.warning, tr("Opening the page…").into_owned())
+        } else if let Some((w, h)) = live {
+            (t.success, trf("Live  ·  {}×{}  ·  {} fps", &[&w, &h, &format!("{fps:.0}")]))
+        } else {
+            (t.warning, tr("Waiting for the page…").into_owned())
+        };
+        let shown = self.link.as_ref().is_some_and(|l| l.shown());
+        preference_row(ui, 52.0, |ui| {
+            preference_icon(ui, t, Icon::Link);
+            preference_status(ui, t, "Link", &text, dot, PREFERENCE_CONTROL_WIDTH + 70.0);
+            ui.with_layout(widgets::end(Align::Center), |ui| {
+                ui.allocate_exact_size(vec2(32.0, 18.0), Sense::hover());
+                if !self.s.recent_links.is_empty() {
+                    let mut pick = None;
+                    egui::ComboBox::from_id_salt("recent-links")
+                        .selected_text(widgets::Txt::new("Recent links").font(font(13.0)))
+                        .width(PREFERENCE_CONTROL_WIDTH)
+                        .truncate()
+                        .show_ui(ui, |ui| {
+                            for u in &self.s.recent_links {
+                                if ui.selectable_label(false, widgets::Txt::new(short_url(u, 52)).font(font(12.0))).clicked() {
+                                    pick = Some(u.clone());
+                                }
+                            }
+                        });
+                    if let Some(u) = pick {
+                        self.load_link(&u);
                     }
                 }
-            } else {
-                widgets::label(
-                    ui,
-                    widgets::Txt::new("Paste a link to your slides in the bar above the preview. Next and Back move the slides — also from the control panel and ⌃⌥← →.")
-                        .font(font(12.0))
-                        .color(t.text_tertiary),
-                );
-            }
-            if !self.s.recent_links.is_empty() {
-                let mut pick = None;
-                egui::ComboBox::from_id_salt("recent-links")
-                    .selected_text(widgets::Txt::new("Recent links").font(font(13.0)))
-                    .width(ui.available_width())
-                    .show_ui(ui, |ui| {
-                        for u in &self.s.recent_links {
-                            if ui.selectable_label(false, widgets::Txt::new(short_url(u, 52)).font(font(12.0))).clicked() {
-                                pick = Some(u.clone());
-                            }
-                        }
-                    });
-                if let Some(u) = pick {
-                    self.load_link(&u);
-                }
-            }
+            });
         });
+        if url.is_empty() {
+            preference_note(ui, t, "Paste a link to your slides in the bar above the preview. Next and Back move the slides — also from the control panel and ⌃⌥← →.");
+        } else {
+            preference_divider(ui);
+            let shown_title = if title.is_empty() { url.clone() } else { title };
+            preference_row(ui, 50.0, |ui| {
+                preference_detail(ui, t, &short_url(&shown_title, 48), &short_url(&url, 60), t.text_tertiary);
+                ui.with_layout(widgets::end(Align::Center), |ui| {
+                    let label = if shown { "Hide page" } else { "Show page" };
+                    if widgets::button(ui, t, Variant::Outline, Some(Icon::Window), label, None, None, 24.0)
+                        .on_hover_tr("Show the page to click or sign in").clicked()
+                    {
+                        if let Some(l) = &mut self.link {
+                            l.set_shown(!shown);
+                        }
+                    }
+                });
+            });
+        }
     }
 
     // -- setup check -------------------------------------------------------------
@@ -3231,223 +3232,205 @@ impl StudioApp {
         let state = self.sources.get(&role).map(|h| h.state());
         let fps = self.sources.get(&role).map(|h| h.fps()).unwrap_or(0.0);
         let frame_dims = self.sources.get(&role).and_then(|h| h.slot.get()).map(|f| (f.width, f.height));
-
-        widgets::card(ui, t, |ui| {
-            widgets::row(ui, |ui| {
-                let (r, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
-                ui.painter().rect(r, CornerRadius::same(R_SM + 2), t.bg_inset, Stroke::new(1.0, t.border_subtle), StrokeKind::Inside);
-                let ic = match role {
-                    Role::Camera => Icon::Camera,
-                    Role::Screen => Icon::Screen,
-                    Role::Tablet => Icon::Tablet,
-                Role::Link => Icon::Link,
-                };
-                icons::paint(ui.painter(), Rect::from_center_size(r.center(), vec2(18.0, 18.0)), ic, t.text_primary);
-                ui.add_space(S4);
-                widgets::col(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    widgets::label(ui, widgets::Txt::new(role.label()).font(font_medium(14.0)).color(t.text_primary));
-                    let (dot, text, pulse) = status_line(t, self.live, &current, current_dev.as_ref(), state.as_ref(), fps, frame_dims);
-                    widgets::row(ui, |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        widgets::status_dot(ui, dot, pulse);
-                        widgets::label(ui, widgets::Txt::new(text).font(font(12.0)).color(t.text_secondary));
-                    });
-                });
+        let icon = match role {
+            Role::Camera => Icon::Camera,
+            Role::Screen => Icon::Screen,
+            Role::Tablet => Icon::Tablet,
+            Role::Link => Icon::Link,
+        };
+        let (dot, text, _) = status_line(t, self.live, &current, current_dev.as_ref(), state.as_ref(), fps, frame_dims);
+        preference_row(ui, 52.0, |ui| {
+            preference_icon(ui, t, icon);
+            preference_status(ui, t, role.label(), &text, dot, PREFERENCE_CONTROL_WIDTH + 70.0);
+            ui.with_layout(widgets::end(Align::Center), |ui| {
                 if role == Role::Camera {
-                    ui.with_layout(widgets::end(Align::Center), |ui| {
-                        let mut on = self.s.camera_on;
-                        if widgets::switch(ui, t, &mut on).on_hover_tr("Video on / off (the camera light goes out)").changed() {
-                            self.toggle_camera();
-                        }
-                    });
-                }
-            });
-            ui.add_space(S4);
-            let selected_text = current_dev.as_ref().map(|d| i18n::tr_device_name(&d.name)).unwrap_or_else(|| {
-                if current.is_some() {
-                    "Disconnected".into()
+                    let mut on = self.s.camera_on;
+                    if widgets::switch(ui, t, &mut on).on_hover_tr("Video on / off (the camera light goes out)").changed() {
+                        self.toggle_camera();
+                    }
                 } else {
-                    "None".into()
+                    // Keep every source menu in one column with the camera's.
+                    ui.allocate_exact_size(vec2(32.0, 18.0), Sense::hover());
                 }
-            });
-            let mut choice = current.clone();
-            egui::ComboBox::from_id_salt(("dev", role.label()))
-                .selected_text(widgets::Txt::new(selected_text).font(font(13.0)))
-                .width(ui.available_width())
-                .height(360.0)
-                .show_ui(ui, |ui| {
-                    ui.set_min_width(280.0);
-                    ui.selectable_value(&mut choice, None, widgets::Txt::new("None").color(t.text_secondary));
-                    let mut last_kind = None;
-                    for d in &candidates {
-                        if (role == Role::Tablet || role == Role::Screen) && last_kind != Some(d.kind) {
-                            last_kind = Some(d.kind);
-                            ui.add_space(4.0);
-                            widgets::label(
-                                ui,
-                                widgets::Txt::new(match d.kind {
+                let selected_text = current_dev.as_ref().map(|d| i18n::tr_device_name(&d.name)).unwrap_or_else(|| {
+                    if current.is_some() { "Disconnected".into() } else { "None".into() }
+                });
+                let mut choice = current.clone();
+                egui::ComboBox::from_id_salt(("dev", role.label()))
+                    .selected_text(widgets::Txt::new(selected_text).font(font(13.0)))
+                    .width(PREFERENCE_CONTROL_WIDTH)
+                    .truncate()
+                    .height(360.0)
+                    .show_ui(ui, |ui| {
+                        ui.set_min_width(280.0);
+                        ui.selectable_value(&mut choice, None, widgets::Txt::new("None").color(t.text_secondary));
+                        let mut last_kind = None;
+                        for d in &candidates {
+                            if (role == Role::Tablet || role == Role::Screen) && last_kind != Some(d.kind) {
+                                last_kind = Some(d.kind);
+                                ui.add_space(4.0);
+                                widgets::label(ui, widgets::Txt::new(match d.kind {
                                     DeviceKind::MobileScreen => "iPad & iPhone (cable)",
                                     DeviceKind::Display => "Displays (Sidecar, AirPlay receiver)",
                                     DeviceKind::Camera => "Capture adapters & cameras",
                                     DeviceKind::Window => "Single windows (only that window is shared)",
-                                })
-                                .font(font_medium(11.0))
-                                .color(t.text_tertiary),
-                            );
+                                }).font(font_medium(11.0)).color(t.text_tertiary));
+                            }
+                            let label = widgets::Txt::new(format!("{}   {}", i18n::tr_device_name(&d.name), i18n::tr_parts(&d.detail))).font(font(13.0));
+                            ui.selectable_value(&mut choice, Some(d.id.clone()), label);
                         }
-                        let label = widgets::Txt::new(format!("{}   {}", i18n::tr_device_name(&d.name), i18n::tr_parts(&d.detail))).font(font(13.0));
-                        ui.selectable_value(&mut choice, Some(d.id.clone()), label);
-                    }
-                    if candidates.is_empty() {
-                        widgets::label(ui, widgets::Txt::new("Nothing found yet").color(t.text_tertiary));
-                    }
-                });
-            if choice != current {
-                *self.s.device_for_mut(role) = choice;
-            }
-            // Contextual help.
-            match (&state, role) {
-                (Some(SourceState::NeedsPermission(_)), _) => {
-                    widgets::label(ui, widgets::Txt::new("Waiting for your permission — it starts by itself once allowed.").font(font(12.0)).color(t.text_tertiary));
-                    if widgets::button(ui, t, Variant::Primary, Some(Icon::Check), "Fix in Setup check", None, Some(ui.available_width()), 32.0).clicked() {
-                        self.setup_open = true;
-                    }
+                        if candidates.is_empty() {
+                            widgets::label(ui, widgets::Txt::new("Nothing found yet").color(t.text_tertiary));
+                        }
+                    })
+                    .response
+                    .accessible_name(tr(role.label()));
+                if choice != current {
+                    *self.s.device_for_mut(role) = choice;
                 }
-                (_, Role::Screen) if self.live && self.perm(PermKind::Screen) != PermStatus::Granted => {
-                    widgets::label(
-                        ui,
-                        widgets::Txt::new("Allow screen recording in Setup check to share your screen or a single window.")
-                            .font(font(12.0))
-                            .color(t.text_tertiary),
-                    );
-                }
-                (_, Role::Link) if current_dev.is_none() => {
-                    widgets::label(
-                        ui,
-                        widgets::Txt::new("Load your link in the bar above — it opens in your browser. Then choose that browser window here.")
-                            .font(font(12.0))
-                            .color(t.text_tertiary),
-                    );
-                }
-                (_, Role::Tablet) if current_dev.is_none() => {
-                    let help = if cfg!(target_os = "macos") {
-                        "Plug the iPad in with a USB cable, unlock it and tap Trust. It shows up here on its own — no app needed on the iPad."
-                    } else {
-                        "Connect the iPad through an HDMI capture adapter (it appears as a camera), or mirror it to an AirPlay receiver app and choose that display."
-                    };
-                    widgets::label(ui, widgets::Txt::new(help).font(font(12.0)).color(t.text_tertiary));
-                }
-                _ => {}
-            }
+            });
         });
+        // Contextual help.
+        match (&state, role) {
+            (Some(SourceState::NeedsPermission(_)), _) => {
+                if preference_note_button(ui, t, "Waiting for your permission — it starts by itself once allowed.", "Permissions") {
+                    self.settings_tab = 4;
+                }
+            }
+            (_, Role::Screen) if self.live && self.perm(PermKind::Screen) != PermStatus::Granted => {
+                preference_note(ui, t, "Allow screen recording in Setup check to share your screen or a single window.");
+            }
+            (_, Role::Tablet) if current_dev.is_none() => {
+                preference_note(ui, t, if cfg!(target_os = "macos") {
+                    "Plug the iPad in with a USB cable, unlock it and tap Trust. It shows up here on its own — no app needed on the iPad."
+                } else {
+                    "Connect the iPad through an HDMI capture adapter (it appears as a camera), or mirror it to an AirPlay receiver app and choose that display."
+                });
+            }
+            _ => {}
+        }
     }
 
     fn recording_audio_ui(&mut self, ui: &mut Ui, t: &Tokens) {
         let active = self.recording.is_some();
-        let full = ui.available_width();
         widgets::caption(ui, t, "Recording audio");
-        let sel = self.s.mic.clone().unwrap_or_else(|| "System default".into());
-        let mut choice = self.s.mic.clone();
-        widgets::row(ui, |ui| {
-            ui.add_enabled_ui(!active, |ui| {
-                egui::ComboBox::from_id_salt("mic")
-                    .selected_text(widgets::Txt::new(sel).font(font(13.0)))
-                    .width((ui.available_width() - 58.0).max(90.0))
-                    .truncate()
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut choice, None, widgets::Txt::new("System default"));
-                        for m in &self.mics {
-                            ui.selectable_value(&mut choice, Some(m.clone()), m);
-                        }
-                    })
-                    .response
-                    .accessible_name(tr("Microphone"));
-            });
-            ui.with_layout(widgets::end(Align::Center), |ui| {
-                let mut enabled = !self.s.mic_muted;
-                if widgets::switch(ui, t, &mut enabled).accessible_name(tr("Microphone")).changed() {
-                    self.toggle_mute();
-                }
-            });
-        });
-        if self.s.record_audio {
-            if choice != self.s.mic {
-                self.s.mic = choice;
-                if self.bridge.is_some() {
-                    self.toggle_bridge();
-                    self.toggle_bridge();
-                }
-            }
-            let rec = self.recording.as_ref();
-            Self::audio_fader(
-                ui, t, "Microphone volume", &mut self.s.mic_volume,
-                rec.and_then(|r| r.microphone.as_deref()), rec.is_some_and(Recording::is_paused),
-            );
-            if self.live && self.perm(PermKind::Microphone) != PermStatus::Granted
-                && widgets::button(ui, t, Variant::Outline, None, "Allow microphone in Setup check", None, Some(full), 32.0).clicked()
-            {
-                self.setup_open = true;
-            }
-        }
-        let supported = capture::screen_audio_supported();
-        ui.separator();
-        widgets::row(ui, |ui| {
-            widgets::label(ui, widgets::Txt::new("Screen audio").font(font_medium(13.0)).color(t.text_primary));
-            ui.with_layout(widgets::end(Align::Center), |ui| {
-                ui.add_enabled_ui(supported, |ui| {
-                    let mut enabled = self.s.record_screen_audio && !self.s.screen_audio_muted;
-                    if widgets::switch(ui, t, &mut enabled).accessible_name(tr("Record screen audio")).changed() { self.toggle_screen_mute(); }
+        preference_group(ui, |ui| {
+            let sel = self.s.mic.clone().unwrap_or_else(|| "System default".into());
+            let mut choice = self.s.mic.clone();
+            preference_row(ui, 42.0, |ui| {
+                widgets::label(ui, widgets::Txt::new("Microphone"));
+                ui.with_layout(widgets::end(Align::Center), |ui| {
+                    let mut enabled = !self.s.mic_muted;
+                    if widgets::switch(ui, t, &mut enabled).accessible_name(tr("Microphone")).changed() {
+                        self.toggle_mute();
+                    }
+                    ui.add_enabled_ui(!active, |ui| {
+                        egui::ComboBox::from_id_salt("mic")
+                            .selected_text(widgets::Txt::new(sel).font(font(13.0)))
+                            .width(PREFERENCE_CONTROL_WIDTH)
+                            .truncate()
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut choice, None, widgets::Txt::new("System default"));
+                                for m in &self.mics {
+                                    ui.selectable_value(&mut choice, Some(m.clone()), m);
+                                }
+                            })
+                            .response
+                            .on_disabled_hover_text(tr("The microphone can't be changed while recording."))
+                            .accessible_name(tr("Microphone"));
+                    });
                 });
             });
-        });
-        if !supported {
-            widgets::label(ui, widgets::Txt::new("Screen audio requires macOS 13 or later.").font(font(12.0)).color(t.text_tertiary));
-            return;
-        }
-        if self.s.record_screen_audio {
-            if self.live && self.perm(PermKind::Screen) != PermStatus::Granted
-                && widgets::button(ui, t, Variant::Outline, None, "Allow screen recording in Setup check", None, Some(full), 32.0).clicked()
-            {
-                self.setup_open = true;
+            if self.s.record_audio {
+                if choice != self.s.mic {
+                    self.s.mic = choice;
+                    if self.bridge.is_some() {
+                        self.toggle_bridge();
+                        self.toggle_bridge();
+                    }
+                }
+                preference_divider(ui);
+                let rec = self.recording.as_ref();
+                Self::audio_fader(ui, t, "Microphone volume", &mut self.s.mic_volume,
+                    rec.and_then(|r| r.microphone.as_deref()), rec.is_some_and(Recording::is_paused));
+                if self.live && self.perm(PermKind::Microphone) != PermStatus::Granted {
+                    preference_divider(ui);
+                    if preference_note_button(ui, t, "Studio Record can't hear the microphone yet.", "Allow microphone") {
+                        self.settings_tab = 4;
+                    }
+                }
             }
-            let rec = self.recording.as_ref();
-            Self::audio_fader(
-                ui, t, "Screen audio volume", &mut self.s.screen_audio_volume,
-                rec.and_then(|r| r.screen_audio.as_deref()), rec.is_some_and(Recording::is_paused),
-            );
-        } else {
-            widgets::label(ui, widgets::Txt::new("Include sound from the selected screen or window’s app.").font(font(12.0)).color(t.text_tertiary));
-        }
+        });
+        ui.add_space(S8);
+        let supported = capture::screen_audio_supported();
+        widgets::caption(ui, t, "Screen audio");
+        preference_group(ui, |ui| {
+            preference_row(ui, 42.0, |ui| {
+                widgets::label(ui, widgets::Txt::new("Record screen audio"));
+                ui.with_layout(widgets::end(Align::Center), |ui| {
+                    ui.add_enabled_ui(supported, |ui| {
+                        let mut enabled = self.s.record_screen_audio && !self.s.screen_audio_muted;
+                        if widgets::switch(ui, t, &mut enabled).accessible_name(tr("Record screen audio")).changed() {
+                            self.toggle_screen_mute();
+                        }
+                    });
+                });
+            });
+            if !supported {
+                preference_divider(ui);
+                preference_note(ui, t, "Screen audio requires macOS 13 or later.");
+                return;
+            }
+            preference_divider(ui);
+            if self.s.record_screen_audio {
+                let rec = self.recording.as_ref();
+                Self::audio_fader(ui, t, "Screen audio volume", &mut self.s.screen_audio_volume,
+                    rec.and_then(|r| r.screen_audio.as_deref()), rec.is_some_and(Recording::is_paused));
+                if self.live && self.perm(PermKind::Screen) != PermStatus::Granted {
+                    preference_divider(ui);
+                    if preference_note_button(ui, t, "Studio Record can't hear the screen yet.", "Allow screen recording") {
+                        self.settings_tab = 4;
+                    }
+                }
+            } else {
+                preference_note(ui, t, "Include sound from the selected screen or window’s app.");
+            }
+        });
     }
 
+    /// A volume row: name, slider and value, with a level meter underneath while recording.
     fn audio_fader(ui: &mut Ui, t: &Tokens, name: &str, volume: &mut u8, track: Option<&InputTrack>, paused: bool) {
-        ui.scope(|ui| {
-            widgets::col(ui, |ui| widgets::label(ui, widgets::Txt::new(name).font(font(12.0)).color(t.text_secondary)));
-            ui.spacing_mut().slider_width = (ui.available_width() - 64.0).max(48.0);
-            ui.spacing_mut().slider_rail_height = 5.0;
-            ui.visuals_mut().widgets.inactive.bg_fill = Color32::from_rgb(142, 142, 147);
-            ui.visuals_mut().selection.bg_fill = t.accent;
-            let changed = ui.add(egui::Slider::new(volume, 0..=100).suffix("%").trailing_fill(true))
-                .accessible_name(tr(name))
-                .changed();
-            if let Some(track) = track {
-                if changed {
+        preference_row(ui, 42.0, |ui| {
+            widgets::label(ui, widgets::Txt::new(name));
+            ui.with_layout(widgets::end(Align::Center), |ui| {
+                preference_slider_style(ui, t);
+                let changed = ui.add(egui::Slider::new(volume, 0..=100).suffix("%").trailing_fill(true))
+                    .accessible_name(tr(name))
+                    .changed();
+                if let (Some(track), true) = (track, changed) {
                     track.set_volume(*volume);
                 }
-                widgets::meter(ui, t, if paused { 0.0 } else { track.level() }, ui.available_width());
-                match track.state() {
-                    InputState::Waiting if !paused => {
-                        widgets::label(ui, widgets::Txt::new("Waiting for audio…").font(font(12.0)).color(t.text_tertiary));
-                    }
-                    InputState::Error(message) => {
-                        widgets::label(ui, widgets::Txt::new("Audio unavailable").font(font(12.0)).color(t.danger)).on_hover_tr(message);
-                    }
-                    _ => {}
+            });
+        });
+        let Some(track) = track else { return };
+        preference_row(ui, 26.0, |ui| {
+            let status = match track.state() {
+                InputState::Waiting if !paused => Some(("Waiting for audio…", t.text_tertiary, None)),
+                InputState::Error(message) => Some(("Audio unavailable", t.danger, Some(message))),
+                _ => None,
+            };
+            if let Some((text, color, message)) = status {
+                let label = widgets::label(ui, widgets::Txt::new(text).font(font(12.0)).color(color));
+                if let Some(message) = message {
+                    label.on_hover_tr(message);
                 }
             }
+            ui.with_layout(widgets::end(Align::Center), |ui| {
+                widgets::meter(ui, t, if paused { 0.0 } else { track.level() }, PREFERENCE_CONTROL_WIDTH + 60.0);
+            });
         });
     }
+
 
     fn recording_engine_controls(&mut self, ui: &mut Ui, t: &Tokens) {
         let ctx = ui.ctx().clone();
@@ -3500,126 +3483,85 @@ impl StudioApp {
     }
 
     fn output_card(&mut self, ui: &mut Ui, t: &Tokens) {
-        widgets::card(ui, t, |ui| {
-            let full = ui.available_width();
-            ui.add_space(S4);
-            self.recording_audio_ui(ui, t);
-            ui.add_space(S4);
-            ui.separator();
-            ui.add_space(S4);
-
+        widgets::caption(ui, t, "Virtual camera");
+        preference_group(ui, |ui| {
             // Camera output for calls.
             let mut on = self.vcam.is_some();
-            widgets::row(ui, |ui| {
-                icons::paint(ui.painter(), Rect::from_center_size(ui.cursor().min + vec2(9.0, 10.0), vec2(18.0, 18.0)), Icon::Broadcast, t.text_primary);
-                ui.add_space(26.0);
-                widgets::col(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    widgets::label(ui, widgets::Txt::new("Camera for calls").font(font_medium(14.0)).color(t.text_primary));
-                    if !on { widgets::label(ui, widgets::Txt::new("Teams, Meet and Zoom see this picture").font(font(12.0)).color(t.text_tertiary)); }
-                });
+            let (detail, color) = match self.vcam.as_ref().map(|v| v.status()) {
+                None => (tr("Teams, Meet and Zoom see this picture").into_owned(), t.text_secondary),
+                Some(VcamStatus::Starting) => (tr("Connecting…").into_owned(), t.text_secondary),
+                Some(VcamStatus::On { target }) => (trf("Camera name: {}", &[&target]), t.success),
+                Some(VcamStatus::NeedsDriver(_)) => (tr("No virtual camera driver found.").into_owned(), t.warning),
+                Some(VcamStatus::Error(e)) => (e, t.danger),
+            };
+            preference_row(ui, 50.0, |ui| {
+                preference_detail(ui, t, "Camera for calls", &detail, color);
                 ui.with_layout(widgets::end(Align::Center), |ui| {
-                    if widgets::switch(ui, t, &mut on).changed() {
+                    if widgets::switch(ui, t, &mut on).accessible_name(tr("Camera for calls")).changed() {
                         self.toggle_vcam();
                     }
                 });
             });
-            if let Some(v) = &self.vcam {
-                match v.status() {
-                    VcamStatus::Starting => {
-                        widgets::label(ui, widgets::Txt::new("Connecting…").font(font(12.0)).color(t.text_tertiary));
-                    }
-                    VcamStatus::On { target } => {
-                        widgets::row_wrapped(ui, |ui| {
-                            widgets::status_dot(ui, t.success, false);
-                            widgets::label(
-                                ui,
-                                widgets::Txt::new(trf("Camera name: {}", &[&target]))
-                                    .font(font(12.0))
-                                    .color(t.text_secondary),
-                            );
-                        });
-                    }
-                    VcamStatus::NeedsDriver(msg) => {
-                        widgets::label(ui, widgets::Txt::new(msg).font(font(12.0)).color(t.text_secondary));
-                        if widgets::button(ui, t, Variant::Outline, Some(Icon::External), "Get the free camera driver", None, Some(full), 32.0).clicked() {
-                            let url = if cfg!(target_os = "linux") {
-                                "https://github.com/umlaeute/v4l2loopback#install"
-                            } else {
-                                "https://obsproject.com/download"
-                            };
-                            let _ = open::that(url);
-                        }
-                        widgets::label(
-                            ui,
-                            widgets::Txt::new(if cfg!(target_os = "macos") {
-                                "After installing OBS, open it once and click Start Virtual Camera to approve the driver, then quit OBS."
-                            } else {
-                                "Studio Record connects automatically as soon as it's there."
-                            })
-                            .font(font(12.0))
-                            .color(t.text_tertiary),
-                        );
-                    }
-                    VcamStatus::Error(e) => {
-                        widgets::label(ui, widgets::Txt::new(e).font(font(12.0)).color(t.danger));
-                    }
+            if let Some(VcamStatus::NeedsDriver(_)) = self.vcam.as_ref().map(|v| v.status()) {
+                preference_divider(ui);
+                let help = if cfg!(target_os = "macos") {
+                    "After installing OBS, open it once and click Start Virtual Camera to approve the driver, then quit OBS."
+                } else {
+                    "Studio Record connects automatically as soon as it's there."
+                };
+                if preference_note_button(ui, t, help, "Get driver") {
+                    let _ = open::that(if cfg!(target_os = "linux") { "https://github.com/umlaeute/v4l2loopback#install" }
+                        else { "https://obsproject.com/download" });
                 }
             }
             if self.vcam_targets.len() > 1 {
-                let sel = self.s.vcam_target.clone().unwrap_or_else(|| "Automatic".into());
-                let mut choice = self.s.vcam_target.clone();
-                egui::ComboBox::from_id_salt("vcam-target").selected_text(widgets::Txt::new(&sel)).width(ui.available_width()).show_ui(ui, |ui| {
-                    ui.selectable_value(&mut choice, None, widgets::Txt::new("Automatic"));
-                    for n in &self.vcam_targets {
-                        ui.selectable_value(&mut choice, Some(n.clone()), n);
-                    }
+                preference_divider(ui);
+                preference_row(ui, 42.0, |ui| {
+                    widgets::label(ui, widgets::Txt::new("Camera device"));
+                    ui.with_layout(widgets::end(Align::Center), |ui| {
+                        let sel = self.s.vcam_target.clone().unwrap_or_else(|| "Automatic".into());
+                        let mut choice = self.s.vcam_target.clone();
+                        egui::ComboBox::from_id_salt("vcam-target").selected_text(widgets::Txt::new(&sel).font(font(13.0)))
+                            .width(PREFERENCE_CONTROL_WIDTH).truncate().show_ui(ui, |ui| {
+                                ui.selectable_value(&mut choice, None, widgets::Txt::new("Automatic"));
+                                for n in &self.vcam_targets {
+                                    ui.selectable_value(&mut choice, Some(n.clone()), n);
+                                }
+                            });
+                        if choice != self.s.vcam_target {
+                            self.s.vcam_target = choice;
+                            self.restart_vcam();
+                        }
+                    });
                 });
-                if choice != self.s.vcam_target {
-                    self.s.vcam_target = choice;
-                    self.restart_vcam();
-                }
             }
+            preference_divider(ui);
             // Audio for calls.
             let mut bon = self.bridge.is_some();
-            widgets::row(ui, |ui| {
-                icons::paint(ui.painter(), Rect::from_center_size(ui.cursor().min + vec2(9.0, 10.0), vec2(18.0, 18.0)), Icon::Mic, t.text_primary);
-                ui.add_space(26.0);
-                widgets::col(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    widgets::label(ui, widgets::Txt::new("Audio for calls").font(font_medium(14.0)).color(t.text_primary));
-                    if !bon { widgets::label(ui, widgets::Txt::new("Your voice through Studio Record, with Mute").font(font(12.0)).color(t.text_tertiary)); }
-                });
+            let (detail, color) = match self.bridge.as_ref().map(|b| b.status()) {
+                None => (tr("Your voice through Studio Record, with Mute").into_owned(), t.text_secondary),
+                Some(BridgeStatus::Starting) => (tr("Connecting…").into_owned(), t.text_secondary),
+                Some(BridgeStatus::On(dev)) => (trf("Microphone name: {}", &[&audio_bridge_input_name(&dev)]), t.success),
+                Some(BridgeStatus::Error(e)) => (e, t.danger),
+            };
+            preference_row(ui, 50.0, |ui| {
+                preference_detail(ui, t, "Audio for calls", &detail, color);
                 ui.with_layout(widgets::end(Align::Center), |ui| {
-                    if widgets::switch(ui, t, &mut bon).changed() {
+                    if widgets::switch(ui, t, &mut bon).accessible_name(tr("Audio for calls")).changed() {
                         self.toggle_bridge();
                     }
                 });
             });
-            if let Some(b) = &self.bridge {
-                match b.status() {
-                    BridgeStatus::On(dev) => {
-                        let mic_name = audio_bridge_input_name(&dev);
-                        widgets::row_wrapped(ui, |ui| {
-                            widgets::status_dot(ui, t.success, false);
-                            widgets::label(ui, widgets::Txt::new(trf("Microphone name: {}", &[&mic_name])).font(font(12.0)).color(t.text_secondary));
-                        });
+            preference_divider(ui);
+            preference_row(ui, 50.0, |ui| {
+                preference_detail(ui, t, "Output window",
+                    "A clean window with just the picture — choose it when you share a window in a call.", t.text_secondary);
+                ui.with_layout(widgets::end(Align::Center), |ui| {
+                    if widgets::button(ui, t, Variant::Outline, Some(Icon::Window), "Open", None, None, 24.0).clicked() {
+                        self.output_window = true;
                     }
-                    BridgeStatus::Starting => {
-                        widgets::label(ui, widgets::Txt::new("Connecting…").font(font(12.0)).color(t.text_tertiary));
-                    }
-                    BridgeStatus::Error(e) => {
-                        widgets::label(ui, widgets::Txt::new(e).font(font(12.0)).color(t.danger));
-                    }
-                }
-            }
-            if widgets::button(ui, t, Variant::Ghost, Some(Icon::Window), "Open output window to share", None, Some(full), 32.0)
-                .on_hover_tr("A clean window with just the picture — choose it when you share a window in a call.")
-                .clicked()
-            {
-                self.output_window = true;
-            }
-
+                });
+            });
         });
     }
 
@@ -4932,6 +4874,73 @@ fn preference_description(ui: &mut Ui, t: &Tokens, label: &str, detail: &str) {
     let align = if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
     widgets::paint_text(&painter, pos2(x, bounds.center().y - 8.0), align, &tr(label), font_medium(13.0), t.text_primary);
     widgets::paint_text(&painter, pos2(x, bounds.center().y + 9.0), align, &tr(detail), font(11.5), t.text_secondary);
+}
+
+/// Width of the main control (a menu or slider) at the end of a settings row.
+const PREFERENCE_CONTROL_WIDTH: f32 = 200.0;
+
+fn preference_slider_style(ui: &mut Ui, t: &Tokens) {
+    ui.spacing_mut().slider_width = 140.0;
+    ui.spacing_mut().slider_rail_height = 5.0;
+    ui.visuals_mut().widgets.inactive.bg_fill = Color32::from_rgb(142, 142, 147);
+    ui.visuals_mut().selection.bg_fill = t.accent;
+}
+
+/// A title with one line of detail in the given colour, at the start of a row.
+fn preference_detail(ui: &mut Ui, t: &Tokens, label: &str, detail: &str, color: Color32) {
+    let rtl = i18n::rtl();
+    let width = (ui.available_width() - 110.0).max(40.0);
+    let (bounds, _) = ui.allocate_exact_size(vec2(width, 36.0), Sense::hover());
+    let painter = ui.painter().with_clip_rect(bounds);
+    let x = if rtl { bounds.right() } else { bounds.left() };
+    let align = if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
+    widgets::paint_text(&painter, pos2(x, bounds.center().y - 8.0), align, &tr(label), font_medium(13.0), t.text_primary);
+    widgets::paint_text(&painter, pos2(x, bounds.center().y + 9.0), align, &tr(detail), font(11.5), color);
+}
+
+/// A title over a status dot and status text, leaving `reserve` points for the row's controls.
+fn preference_status(ui: &mut Ui, t: &Tokens, label: &str, status: &str, dot: Color32, reserve: f32) {
+    let rtl = i18n::rtl();
+    let width = (ui.available_width() - reserve).max(40.0);
+    let (bounds, _) = ui.allocate_exact_size(vec2(width, 36.0), Sense::hover());
+    let painter = ui.painter().with_clip_rect(bounds);
+    let sign = if rtl { -1.0 } else { 1.0 };
+    let x = if rtl { bounds.right() } else { bounds.left() };
+    let align = if rtl { Align2::RIGHT_CENTER } else { Align2::LEFT_CENTER };
+    widgets::paint_text(&painter, pos2(x, bounds.center().y - 8.0), align, &tr(label), font_medium(13.0), t.text_primary);
+    painter.circle_filled(pos2(x + sign * 3.5, bounds.center().y + 9.0), 3.5, dot);
+    widgets::paint_text(&painter, pos2(x + sign * 12.0, bounds.center().y + 9.0), align, &tr(status), font(11.5), t.text_secondary);
+}
+
+fn preference_icon(ui: &mut Ui, t: &Tokens, icon: Icon) {
+    let (tile, _) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
+    ui.painter().rect(tile, 7, t.bg_inset, Stroke::new(1.0, t.border_subtle), StrokeKind::Inside);
+    icons::paint(ui.painter(), Rect::from_center_size(tile.center(), vec2(16.0, 16.0)), icon, t.text_primary);
+}
+
+/// Help text inside a settings group, aligned with the row titles.
+fn preference_note(ui: &mut Ui, t: &Tokens, text: &str) {
+    ui.add_space(2.0);
+    ui.with_layout(egui::Layout::top_down(if i18n::rtl() { Align::Max } else { Align::Min }), |ui| {
+        ui.set_width(ui.available_width());
+        ui.add(egui::Label::new(widgets::Txt::new(text).font(font(12.0)).color(t.text_tertiary)).wrap());
+    });
+    ui.add_space(10.0);
+}
+
+/// Help text with a button at the end of the row. Returns whether the button was clicked.
+fn preference_note_button(ui: &mut Ui, t: &Tokens, text: &str, button: &str) -> bool {
+    preference_row(ui, 44.0, |ui| {
+        let width = (ui.available_width() - 160.0).max(60.0);
+        ui.allocate_ui_with_layout(vec2(width, 40.0),
+            egui::Layout::top_down(if i18n::rtl() { Align::Max } else { Align::Min }).with_main_align(Align::Center), |ui| {
+            ui.set_min_height(40.0);
+            ui.add(egui::Label::new(widgets::Txt::new(text).font(font(12.0)).color(t.text_tertiary)).wrap());
+        });
+        ui.with_layout(widgets::end(Align::Center), |ui| {
+            widgets::button(ui, t, Variant::Outline, None, button, None, None, 24.0).clicked()
+        }).inner
+    })
 }
 
 fn picker_card(ui: &Ui, rect: Rect, active: bool) -> Rect {
