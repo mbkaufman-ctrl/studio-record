@@ -682,7 +682,7 @@ enum AudioFor {
 }
 
 fn open_audio(display: &DeviceInfo, feed: ScreenAudioFeed, purpose: AudioFor) -> CaptureHandle {
-    let options = CaptureOptions { max_width: 2, max_height: 2, fps: 1, screen_audio: Some(feed) };
+    let options = CaptureOptions { max_width: 2, max_height: 2, fps: 1, screen_audio: Some(feed), exact_camera_format: false };
     super::open_with(display, options, move |ctx| {
         if let Err(error) = run_sck_mode(&ctx, Target::Display(unsafe { CGMainDisplayID() }), Some(&purpose)) {
             ctx.set(SourceState::Error(error));
@@ -886,6 +886,62 @@ fn run_session(ctx: &CaptureCtx, input: Input, kind: DeviceKind) {
     unsafe { session.stopRunning() };
 }
 
+/// A camera format's size, frame rates and pixel format.
+struct FormatInfo {
+    width: u32,
+    height: u32,
+    max_fps: f64,
+    compressed: bool,
+}
+
+fn format_info(format: &objc2_av_foundation::AVCaptureDeviceFormat) -> FormatInfo {
+    unsafe {
+        let description = format.formatDescription();
+        let size = objc2_core_media::CMVideoFormatDescriptionGetDimensions(&description);
+        let max_fps = format.videoSupportedFrameRateRanges().iter().map(|range| range.maxFrameRate()).fold(0.0, f64::max);
+        // 'dmb1' and 'jpeg' are MJPEG: fine when nothing else gives the size.
+        let subtype = description.media_sub_type();
+        let compressed = subtype == u32::from_be_bytes(*b"dmb1") || subtype == u32::from_be_bytes(*b"jpeg");
+        FormatInfo { width: size.width.max(0) as u32, height: size.height.max(0) as u32, max_fps, compressed }
+    }
+}
+
+/// The largest 16:9-ish format no taller than `max_height` that keeps
+/// `fps` (within half a frame, for 29.97), uncompressed first. Also the
+/// frame duration to lock, when the format supports exactly that rate.
+fn best_format(device: &AVCaptureDevice, max_height: u32, fps: u32) -> Option<(Retained<objc2_av_foundation::AVCaptureDeviceFormat>, Option<CMTime>)> {
+    let want = f64::from(fps.clamp(1, 60)) - 0.5;
+    let formats = unsafe { device.formats() };
+    let best = formats.iter()
+        .map(|format| { let info = format_info(&format); (format, info) })
+        .filter(|(_, info)| info.height <= max_height && info.height >= 360 && info.max_fps >= want
+            && info.width * 9 >= info.height * 15 && info.width * 9 <= info.height * 17)
+        .max_by_key(|(_, info)| (info.height, !info.compressed))?;
+    // Only slow a faster format down (60 → 30), and only to a rate well
+    // inside one of its ranges: an unsupported duration raises an
+    // Objective-C exception. A format that already runs at about `fps`
+    // (29.97, 30.00003) keeps its own default.
+    let target = f64::from(fps.clamp(1, 60));
+    let duration = (best.1.max_fps > target + 0.5).then(|| unsafe { best.0.videoSupportedFrameRateRanges() })
+        .and_then(|ranges| ranges.iter().any(|range| unsafe { range.minFrameRate() <= target - 0.01 && range.maxFrameRate() >= target + 0.01 })
+            .then(|| unsafe { CMTime::new(1, target as i32) }));
+    Some((best.0, duration))
+}
+
+/// The heights this camera can deliver at `fps`, e.g. [1440, 1080, 720].
+pub fn camera_heights(id: &str, fps: u32) -> Vec<u32> {
+    let Some(uid) = id.strip_prefix("av:") else { return Vec::new() };
+    autoreleasepool(|_| unsafe {
+        let Some(device) = AVCaptureDevice::deviceWithUniqueID(&NSString::from_str(uid)) else { return Vec::new() };
+        let want = f64::from(fps.clamp(1, 60)) - 0.5;
+        let mut heights: Vec<u32> = device.formats().iter().map(|format| format_info(&format))
+            .filter(|info| info.max_fps >= want).map(|info| info.height).collect();
+        heights.sort_unstable_by(|a, b| b.cmp(a));
+        heights.dedup();
+        heights
+    })
+}
+
 #[allow(clippy::type_complexity)]
 unsafe fn build_session(
     ctx: &CaptureCtx,
@@ -956,15 +1012,39 @@ unsafe fn build_session(
         return Err("Couldn't attach to this device.".into());
     }
     session.addOutput(&output);
+    let mut locked = None;
     if kind == DeviceKind::Camera {
-        for (height, preset) in [(2160, objc2_av_foundation::AVCaptureSessionPreset3840x2160),
-            (1080, AVCaptureSessionPreset1920x1080), (720, AVCaptureSessionPreset1280x720)] {
-            if ctx.opts.max_height >= height && session.canSetSessionPreset(preset) {
-                session.setSessionPreset(preset);
-                break;
+        let device = match input {
+            Input::Device(uid) => AVCaptureDevice::deviceWithUniqueID(&NSString::from_str(uid)),
+            Input::Display(_) => None,
+        };
+        // Pick the camera's own format, so sizes without a session preset
+        // (2560×1440) work too, and the camera never quietly drops a size.
+        let format = device.as_ref().filter(|_| ctx.opts.exact_camera_format)
+            .and_then(|device| best_format(device, ctx.opts.max_height, ctx.opts.fps));
+        match (device, format) {
+            (Some(device), Some((format, duration))) if device.lockForConfiguration().is_ok() => {
+                device.setActiveFormat(&format);
+                if let Some(duration) = duration {
+                    device.setActiveVideoMinFrameDuration(duration);
+                    device.setActiveVideoMaxFrameDuration(duration);
+                }
+                locked = Some(device);
+            }
+            _ => {
+                for (height, preset) in [(2160, objc2_av_foundation::AVCaptureSessionPreset3840x2160),
+                    (1080, AVCaptureSessionPreset1920x1080), (720, AVCaptureSessionPreset1280x720)] {
+                    if ctx.opts.max_height >= height && session.canSetSessionPreset(preset) {
+                        session.setSessionPreset(preset);
+                        break;
+                    }
+                }
             }
         }
     }
     session.commitConfiguration();
+    if let Some(device) = locked {
+        device.unlockForConfiguration();
+    }
     Ok((session, delegate, queue))
 }

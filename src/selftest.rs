@@ -64,7 +64,7 @@ pub fn run(secs: u64) -> i32 {
     let cam = devices.iter().find(|d| d.kind == DeviceKind::Camera && !d.is_virtual && d.detail == "Built-in")
         .or_else(|| devices.iter().find(|d| d.kind == DeviceKind::Camera && !d.is_virtual));
     let screen = devices.iter().find(|d| d.kind == DeviceKind::Display);
-    let opts = CaptureOptions { max_width: 1280, max_height: 720, fps: 30, screen_audio: None };
+    let opts = CaptureOptions { max_width: 1280, max_height: 720, fps: 30, screen_audio: None, exact_camera_format: false };
 
     let settings = MixSettings { size: mixer::OutputSize::P720, ..Default::default() };
     let scenes = vec![
@@ -112,6 +112,7 @@ pub fn run(secs: u64) -> i32 {
         height: 720,
         fps: 30,
         muted: Default::default(),
+        camera: None,
     }) {
         Ok(r) => r,
         Err(e) => {

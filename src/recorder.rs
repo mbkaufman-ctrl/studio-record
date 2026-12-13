@@ -182,7 +182,7 @@ pub fn encoder_label(enc: &str) -> &'static str {
 }
 
 fn encoder_args(enc: &str, height: u32, high_quality: bool) -> Vec<String> {
-    let mbps = if height >= 2160 { 28 } else if height >= 1080 { 8 } else { 5 };
+    let mbps = if height >= 2160 { 20 } else if height >= 1440 { 12 } else if height >= 1080 { 8 } else { 5 };
     let b = format!("{}M", if high_quality { mbps * 2 } else { mbps });
     let v: Vec<&str> = match enc {
         "h264_videotoolbox" => vec!["-c:v", enc, "-b:v", &b, "-realtime", "1", "-allow_sw", "1", "-profile:v", "high"],
@@ -265,6 +265,84 @@ pub struct RecordRequest {
     pub height: u32,
     pub fps: u32,
     pub muted: Arc<AtomicBool>,
+    /// Also record the camera alone, to a file of its own.
+    pub camera: Option<CameraFileRequest>,
+}
+
+/// A second file with just the camera, for editing (social clips, for
+/// example). Its first audio track is the same mix as the lesson, the second
+/// is the microphone alone.
+pub struct CameraFileRequest {
+    pub width: u32,
+    pub height: u32,
+    /// The camera's latest picture, if it's on.
+    pub frames: Box<dyn Fn() -> Option<FrameRef> + Send>,
+    /// Added to the lesson's file name, e.g. "Camera only".
+    pub suffix: String,
+}
+
+/// Keeps a video file at exactly `fps` frames per second of unpaused wall
+/// time, repeating the last picture when no new one arrives.
+struct Pump {
+    t0: Instant,
+    fps: u32,
+    paused: Arc<AtomicBool>,
+    pauses: PauseTime,
+    stop: Arc<AtomicBool>,
+    dropped: Arc<AtomicU64>,
+}
+
+impl Pump {
+    /// `next` waits briefly for a picture; `Err` means no more pictures.
+    fn run(&self, frame_len: usize, stdin: &mut impl Write, next: &mut dyn FnMut() -> Result<Option<FrameRef>, ()>) -> Option<String> {
+        let black = vec![0u8; frame_len];
+        let mut last: Option<FrameRef> = None;
+        let mut written: u64 = 0;
+        loop {
+            match next() {
+                Ok(Some(f)) if f.data.len() == frame_len => last = Some(f),
+                Ok(_) => {}
+                Err(()) => return None,
+            }
+            if self.stop.load(Ordering::SeqCst) {
+                return None;
+            }
+            if self.paused.load(Ordering::Relaxed) {
+                continue;
+            }
+            let active = self.t0.elapsed().saturating_sub(self.pauses.lock().0);
+            let due = (active.as_secs_f64() * self.fps as f64).floor() as u64 + 1;
+            let behind = due.saturating_sub(written);
+            if behind > 1 {
+                self.dropped.fetch_add(behind - 1, Ordering::Relaxed);
+            }
+            while written < due {
+                let data: &[u8] = last.as_ref().map(|f| f.data.as_slice()).unwrap_or(&black);
+                if let Err(e) = stdin.write_all(data) {
+                    return Some(format!("The recording engine stopped: {e}"));
+                }
+                written += 1;
+            }
+        }
+    }
+}
+
+fn start_encoder(req: &RecordRequest, width: u32, height: u32, out: &Path, log: &Path) -> Result<std::process::Child, String> {
+    let mut args: Vec<String> = vec!["-hide_banner", "-loglevel", "warning", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    args.push(format!("{width}x{height}"));
+    args.extend(["-r".into(), req.fps.to_string(), "-i".into(), "-".into()]);
+    args.extend(encoder_args(&req.encoder, height, req.high_quality));
+    args.push(out.to_string_lossy().into_owned());
+    let log = std::fs::File::create(log).ok();
+    hidden(Command::new(&req.ffmpeg).args(&args))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(log.map(Stdio::from).unwrap_or_else(Stdio::null))
+        .spawn()
+        .map_err(|e| format!("Couldn't start the recording engine: {e}"))
 }
 
 impl Recording {
@@ -294,28 +372,27 @@ impl Recording {
         }).ok_or("Too many recordings have the same name.")??;
         let mic_tmp = req.folder.join(format!(".{base}.audio.wav"));
         let screen_tmp = req.folder.join(format!(".{base}.screen.wav"));
+        let camera = match req.camera.as_ref() {
+            Some(camera) => {
+                let final_path = (1..=1000).map(|n| {
+                    let name = if n == 1 { format!("{base} – {}", camera.suffix) } else { format!("{base} – {} ({n})", camera.suffix) };
+                    req.folder.join(format!("{name}.mp4"))
+                }).find(|path| !path.exists()).ok_or("Too many recordings have the same name.")?;
+                let video = req.folder.join(format!(".{base}.camera.mkv"));
+                let child = start_encoder(&req, camera.width, camera.height, &video, &data_dir().join("last-recording-camera.log"))
+                    .inspect_err(|_| {
+                        let _ = std::fs::remove_file(&video_tmp);
+                    })?;
+                Some((child, video, final_path))
+            }
+            None => None,
+        };
         let log_path = data_dir().join("last-recording.log");
         let _ = std::fs::create_dir_all(data_dir());
 
-        let mut args: Vec<String> = vec!["-hide_banner", "-loglevel", "warning", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s"]
-            .into_iter()
-            .map(String::from)
-            .collect();
-        args.push(format!("{}x{}", req.width, req.height));
-        args.extend(["-r".into(), req.fps.to_string(), "-i".into(), "-".into()]);
-        args.extend(encoder_args(&req.encoder, req.height, req.high_quality));
-        args.push(video_tmp.to_string_lossy().into_owned());
-
-        let log = std::fs::File::create(&log_path).ok();
-        let mut child = hidden(Command::new(&req.ffmpeg).args(&args))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(log.map(Stdio::from).unwrap_or_else(Stdio::null))
-            .spawn()
-            .map_err(|e| {
-                let _ = std::fs::remove_file(&video_tmp);
-                format!("Couldn't start the recording engine: {e}")
-            })?;
+        let mut child = start_encoder(&req, req.width, req.height, &video_tmp, &log_path).inspect_err(|_| {
+            let _ = std::fs::remove_file(&video_tmp);
+        })?;
         let mut stdin = child.stdin.take().ok_or("No pipe to the recording engine")?;
 
         let (tx, rx): (Sender<FrameRef>, Receiver<FrameRef>) = bounded(3);
@@ -341,47 +418,38 @@ impl Recording {
         let (w, h, fps) = (req.width, req.height, req.fps.max(1));
         let ffmpeg = req.ffmpeg.clone();
         let final2 = final_path.clone();
+        let camera_pump = Pump { t0, fps, paused: pz.clone(), pauses: pt.clone(), stop: sp.clone(), dropped: Arc::new(AtomicU64::new(0)) };
+        let pump = Pump { t0, fps, paused: pz, pauses: pt, stop: sp.clone(), dropped: dr };
+        let camera_thread = match (camera, req.camera) {
+            (Some((mut child, video, final_path)), Some(request)) => {
+                let mut stdin = child.stdin.take().ok_or("No pipe to the recording engine")?;
+                let frame_len = (request.width * request.height * 4) as usize;
+                let thread = std::thread::Builder::new().name("camera recorder".into()).spawn(move || {
+                    let frames = request.frames;
+                    let interval = Duration::from_millis(5);
+                    let failed = camera_pump.run(frame_len, &mut stdin, &mut || {
+                        std::thread::sleep(interval);
+                        Ok(frames())
+                    });
+                    drop(stdin);
+                    let ok = child.wait().is_ok_and(|s| s.success());
+                    (failed.is_none() && ok || video.exists(), video, final_path)
+                }).map_err(|e| e.to_string())?;
+                Some(thread)
+            }
+            _ => None,
+        };
         std::thread::Builder::new()
             .name("recorder".into())
             .spawn(move || {
                 let frame_len = (w * h * 4) as usize;
-                let black = vec![0u8; frame_len];
-                let mut last: Option<FrameRef> = None;
-                let mut written: u64 = 0;
-                let mut failed: Option<String> = None;
-                loop {
-                    match rx.recv_timeout(Duration::from_millis(50)) {
-                        Ok(f) if f.data.len() == frame_len => last = Some(f),
-                        Ok(_) => {}
-                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
-                        Err(_) => break,
-                    }
-                    if sp.load(Ordering::SeqCst) {
-                        break;
-                    }
-                    // Keep exactly `fps` frames per second of (unpaused) wall
-                    // time, so the picture never drifts away from the voice.
-                    if pz.load(Ordering::Relaxed) {
-                        continue;
-                    }
-                    let active = t0.elapsed().saturating_sub(pt.lock().0);
-                    let due = (active.as_secs_f64() * fps as f64).floor() as u64 + 1;
-                    let behind = due.saturating_sub(written);
-                    if behind > 1 {
-                        dr.fetch_add(behind - 1, Ordering::Relaxed);
-                    }
-                    while written < due {
-                        let data: &[u8] = last.as_ref().map(|f| f.data.as_slice()).unwrap_or(&black);
-                        if let Err(e) = stdin.write_all(data) {
-                            failed = Some(format!("The recording engine stopped: {e}"));
-                            break;
-                        }
-                        written += 1;
-                    }
-                    if failed.is_some() {
-                        break;
-                    }
-                }
+                let failed = pump.run(frame_len, &mut stdin, &mut || match rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(f) => Ok(Some(f)),
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => Ok(None),
+                    Err(_) => Err(()),
+                });
+                // The camera file ends with the lesson, whatever stopped it.
+                sp.store(true, Ordering::SeqCst);
                 *st.lock() = RecStatus::Finishing;
                 for capture in &audio {
                     capture.stop();
@@ -389,6 +457,14 @@ impl Recording {
                 drop(stdin);
                 let enc_ok = child.wait().is_ok_and(|s| s.success());
                 let audio_parts: Vec<_> = audio.into_iter().filter_map(AudioCapture::finish).collect();
+                let camera = camera_thread.and_then(|thread| thread.join().ok());
+                if let Some((true, video, out)) = &camera {
+                    if finalize(&ffmpeg, video, &audio_parts, out, true).is_ok() {
+                        let _ = std::fs::remove_file(video);
+                    } else {
+                        let _ = std::fs::rename(video, out.with_extension("mkv"));
+                    }
+                }
                 if let Some(msg) = failed {
                     if !video_tmp.exists() {
                         *st.lock() = RecStatus::Failed(msg);
@@ -399,7 +475,7 @@ impl Recording {
                     *st.lock() = RecStatus::Failed("The recording engine couldn't write the video. See last-recording.log.".into());
                     return;
                 }
-                match finalize(&ffmpeg, &video_tmp, &audio_parts, &final2) {
+                match finalize(&ffmpeg, &video_tmp, &audio_parts, &final2, false) {
                     Ok(()) => {
                         let _ = std::fs::remove_file(&video_tmp);
                         for audio in &audio_parts {
@@ -465,7 +541,9 @@ impl Recording {
     }
 }
 
-fn finalize(ffmpeg: &Path, video: &Path, audio: &[TrackFile], out: &Path) -> Result<(), String> {
+/// Joins the video with its audio. With `separate_mic`, a second audio track
+/// carries the microphone alone, for editing.
+fn finalize(ffmpeg: &Path, video: &Path, audio: &[TrackFile], out: &Path, separate_mic: bool) -> Result<(), String> {
     let partial = out.with_extension("partial.mp4");
     let mut cmd = Command::new(ffmpeg);
     cmd.args(["-hide_banner", "-loglevel", "error", "-y", "-i"]).arg(video);
@@ -488,19 +566,27 @@ fn finalize(ffmpeg: &Path, video: &Path, audio: &[TrackFile], out: &Path) -> Res
             cmd.args(["-map", "0:v:0", "-map", "1:a:0", "-af"]).arg(format!("{},apad", delay(track)));
         }
         [mic, screen] => {
-            let filter = format!(
+            let mut filter = format!(
                 "[1:a]aformat=sample_rates=48000:channel_layouts=stereo,{}[mic];\
                  [2:a]aformat=sample_rates=48000:channel_layouts=stereo,{}[screen];\
                  [mic][screen]amix=inputs=2:duration=longest:normalize=0,alimiter=limit=0.95:level=0:latency=1,apad[mixed]",
                 delay(mic),
                 delay(screen),
             );
+            if separate_mic {
+                // The bundled engine has no asplit: read the microphone twice.
+                filter.push_str(&format!(";[1:a]aformat=sample_rates=48000:channel_layouts=stereo,{},apad[voice]", delay(mic)));
+            }
             cmd.args(["-filter_complex", &filter, "-map", "0:v:0", "-map", "[mixed]"]);
+            if separate_mic {
+                cmd.args(["-map", "[voice]", "-metadata:s:a:0", "title=Lesson audio", "-metadata:s:a:1", "title=Microphone only",
+                    "-disposition:a:0", "default", "-disposition:a:1", "0"]);
+            }
         }
         _ => return Err("Too many recording audio inputs.".into()),
     }
     if !audio.is_empty() {
-        cmd.args(["-c:v", "copy", "-c:a", "aac", "-b:a", "160k", "-shortest"]);
+        cmd.args(["-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest"]);
     }
     cmd.arg(&partial);
     let o = hidden(&mut cmd).output().map_err(|e| e.to_string())?;
@@ -561,7 +647,7 @@ mod tests {
         let wav = dir.join("voice.wav");
         let out = dir.join("recording.mp4");
         voice_fixture(&wav, 12_000, 1, 24_000, 0.25);
-        finalize(&ffmpeg, &video, &[TrackFile { path: wav, offset: Duration::from_millis(100) }], &out).unwrap();
+        finalize(&ffmpeg, &video, &[TrackFile { path: wav, offset: Duration::from_millis(100) }], &out, false).unwrap();
         let decoded = Command::new(&ffmpeg)
             .args(["-v", "error", "-i"]).arg(&out)
             .args(["-map", "0:a:0", "-f", "s16le", "-"])
@@ -586,7 +672,7 @@ mod tests {
         finalize(&ffmpeg, &video, &[
             TrackFile { path: mic, offset: Duration::ZERO },
             TrackFile { path: screen, offset: Duration::from_millis(500) },
-        ], &out).unwrap();
+        ], &out, false).unwrap();
 
         let pcm = Command::new(&ffmpeg)
             .args(["-v", "error", "-i"]).arg(&out)
@@ -604,6 +690,75 @@ mod tests {
         assert!(peak(0.7, 1) > 2.0 * peak(0.7, 0), "both tracks should be audible during overlap");
         assert!(peak(1.2, 1) > 0.2 && peak(1.2, 0) < 0.05, "delayed screen track should keep its stereo placement");
         assert!(peak(1.7, 1) < 0.05, "audio padding should be silent");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg"]
+    fn records_the_lesson_and_the_camera_to_two_files() {
+        let ffmpeg = find_ffmpeg().expect("FFmpeg is required for this test");
+        let folder = std::env::temp_dir().join(format!("studio-record-two-files-{}", std::process::id()));
+        let encoder = pick_encoder(&ffmpeg);
+        let camera = || Some(Arc::new(crate::frame::Frame::new(640, 360, vec![200u8; 640 * 360 * 4])));
+        let rec = Recording::start(RecordRequest {
+            ffmpeg: ffmpeg.clone(), high_quality: false, prefix: "Lesson".into(), timestamp: false, encoder,
+            folder: folder.clone(), mic: None, record_audio: false, mic_volume: 100, screen_audio: None,
+            width: 320, height: 180, fps: 30, muted: Default::default(),
+            camera: Some(CameraFileRequest { width: 640, height: 360, frames: Box::new(camera), suffix: "Camera only".into() }),
+        }).unwrap();
+        let frame = Arc::new(crate::frame::Frame::new(320, 180, vec![90u8; 320 * 180 * 4]));
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(2) {
+            let _ = rec.sender().try_send(frame.clone());
+            std::thread::sleep(Duration::from_millis(33));
+        }
+        rec.stop();
+        while matches!(rec.status(), RecStatus::Recording | RecStatus::Finishing) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(matches!(rec.status(), RecStatus::Saved(_)), "{:?}", rec.status());
+        let lesson = folder.join("Lesson.mp4");
+        let camera = folder.join("Lesson – Camera only.mp4");
+        assert!(lesson.exists() && camera.exists(), "{:?}", std::fs::read_dir(&folder).unwrap().collect::<Vec<_>>());
+        for (file, size) in [(&lesson, "320x180"), (&camera, "640x360")] {
+            let info = Command::new(&ffmpeg).args(["-hide_banner", "-i"]).arg(file).output().unwrap();
+            let text = String::from_utf8_lossy(&info.stderr);
+            assert!(text.contains(size), "{file:?}: {text}");
+        }
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg"]
+    fn camera_file_keeps_the_microphone_alone_as_a_second_track() {
+        let ffmpeg = find_ffmpeg().expect("FFmpeg is required for this test");
+        let dir = std::env::temp_dir().join(format!("studio-record-camera-test-{}", std::process::id()));
+        let video = video_fixture(&ffmpeg, &dir);
+        let mic = dir.join("mic.wav");
+        let screen = dir.join("screen.wav");
+        let out = dir.join("camera.mp4");
+        voice_fixture(&mic, 24_000, 1, 24_000, 0.2);
+        voice_fixture(&screen, 48_000, 2, 48_000, 0.4);
+        finalize(&ffmpeg, &video, &[
+            TrackFile { path: mic, offset: Duration::ZERO },
+            TrackFile { path: screen, offset: Duration::from_millis(500) },
+        ], &out, true).unwrap();
+        let track = |index: &str| {
+            let pcm = Command::new(&ffmpeg)
+                .args(["-v", "error", "-i"]).arg(&out)
+                .args(["-map", index, "-f", "f32le", "-"])
+                .output().unwrap();
+            assert!(pcm.status.success(), "{}", String::from_utf8_lossy(&pcm.stderr));
+            pcm.stdout.chunks_exact(4).map(|sample| f32::from_le_bytes(sample.try_into().unwrap())).collect::<Vec<_>>()
+        };
+        let (lesson, voice) = (track("0:a:0"), track("0:a:1"));
+        let peak = |samples: &[f32], seconds: f32| {
+            let start = (48_000.0 * seconds) as usize * 2 + 1;
+            samples[start..start + 4_800].iter().step_by(2).map(|s| s.abs()).fold(0.0, f32::max)
+        };
+        assert!(peak(&lesson, 1.2) > 0.2, "the lesson track has the screen audio");
+        assert!(peak(&voice, 0.2) > 0.05, "the second track has the microphone");
+        assert!(peak(&voice, 1.2) < 0.05, "the second track has no screen audio");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
