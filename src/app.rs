@@ -1854,7 +1854,7 @@ impl StudioApp {
                         });
                     });
                 egui::CentralPanel::no_frame().frame(egui::Frame::new()
-                    .fill(Color32::from_rgb(243, 243, 245)).inner_margin(egui::Margin::symmetric(16, 14)))
+                    .fill(if t.dark { t.bg_base } else { Color32::from_rgb(243, 243, 245) }).inner_margin(egui::Margin::symmetric(16, 14)))
                     .show(ui, |ui| {
                         let width = (ui.available_width() - 12.0) / 2.0;
                         let panel_height = width * 0.37 + 40.0;
@@ -2421,11 +2421,11 @@ impl StudioApp {
                     self.settings_open = false;
                 }
                 #[cfg(target_os = "macos")]
-                if preference_title_bar(ui, SETTINGS_TABS[self.settings_tab].0) {
+                if preference_title_bar(ui, t, SETTINGS_TABS[self.settings_tab].0) {
                     self.settings_open = false;
                 }
                 egui::CentralPanel::no_frame()
-                    .frame(egui::Frame::new().fill(Color32::from_rgb(243, 243, 245)))
+                    .frame(egui::Frame::new().fill(if t.dark { t.bg_base } else { Color32::from_rgb(243, 243, 245) }))
                     .show(ui, |ui| self.sidebar(ui, t));
             },
         );
@@ -2433,7 +2433,7 @@ impl StudioApp {
 
     fn sidebar(&mut self, ui: &mut Ui, t: &Tokens) {
         ui.spacing_mut().item_spacing.y = 0.0;
-        egui::Frame::new().fill(Color32::from_rgb(241, 241, 243)).show(ui, |ui| {
+        egui::Frame::new().fill(if t.dark { t.bg_surface } else { Color32::from_rgb(241, 241, 243) }).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.vertical_centered(|ui| {
                 ui.add_space(7.0);
@@ -2445,9 +2445,9 @@ impl StudioApp {
                         let tab = tab.accessible_name(tr(label)).on_hover_cursor(egui::CursorIcon::PointingHand);
                         let selected = index == self.settings_tab;
                         if selected || tab.hovered() {
-                            ui.painter().rect_filled(bounds, 7, Color32::from_black_alpha(if selected { 17 } else { 8 }));
+                            ui.painter().rect_filled(bounds, 7, if selected { t.accent_soft } else { t.hover_tint });
                         }
-                        let color = if selected { Color32::from_rgb(10, 124, 240) } else { Color32::from_rgb(90, 90, 95) };
+                        let color = if selected { Color32::from_rgb(35, 130, 240) } else { t.text_secondary };
                         icons::paint(ui.painter(), Rect::from_center_size(pos2(bounds.center().x, bounds.top() + 15.0), vec2(20.0, 20.0)), *icon, color);
                         widgets::paint_text(ui.painter(), pos2(bounds.center().x, bounds.top() + 35.0),
                             Align2::CENTER_CENTER, &tr(label), font_medium(11.0), color);
@@ -2497,7 +2497,6 @@ impl StudioApp {
         widgets::caption(ui, t, "Output and audio");
         preference_group(ui, |ui| {
             self.output_card(ui, t);
-            ui.checkbox(&mut self.s.high_quality, widgets::Txt::new("High-quality recording"));
             if self.s.folder.is_some() && ui.button(widgets::Txt::new("Use default folder")).clicked() {
                 self.s.folder = None;
             }
@@ -3628,6 +3627,16 @@ impl StudioApp {
                     }
                 });
             });
+            preference_divider(ui);
+            preference_row(ui, 48.0, |ui| {
+                preference_description(ui, t, "High-quality recording", "Less compression, larger files at the same resolution.");
+                ui.with_layout(widgets::end(Align::Center), |ui| {
+                    ui.add_enabled_ui(self.recording.is_none(), |ui| {
+                        widgets::switch(ui, t, &mut self.s.high_quality)
+                            .accessible_name(tr("High-quality recording"));
+                    });
+                });
+            });
         });
         ui.add_space(S8);
         widgets::caption(ui, t, "Save recordings");
@@ -3637,14 +3646,14 @@ impl StudioApp {
                 widgets::label(ui, widgets::Txt::new("Destination folder"));
                 ui.with_layout(widgets::end(Align::Center), |ui| {
                     #[cfg(target_os = "macos")]
-                    if widgets::button(ui, t, Variant::Outline, None, "Choose recordings folder", None, None, 22.0).clicked() {
+                    if widgets::button(ui, t, Variant::Outline, None, "Choose recordings folder", None, Some(132.0), 24.0).clicked() {
                         if let Some(folder) = choose_recordings_folder() {
                             self.s.folder = Some(folder);
                         }
                     }
                     #[cfg(not(target_os = "macos"))]
                     {
-                        if widgets::button(ui, t, Variant::Outline, None, "Choose recordings folder", None, None, 22.0).clicked() {
+                        if widgets::button(ui, t, Variant::Outline, None, "Choose recordings folder", None, Some(132.0), 24.0).clicked() {
                             let path = PathBuf::from(self.folder_input.trim());
                             if path.is_absolute() {
                                 self.s.folder = Some(path);
@@ -4830,14 +4839,15 @@ fn panel_direction() -> egui::Layout {
 }
 
 fn preference_group<R>(ui: &mut Ui, contents: impl FnOnce(&mut Ui) -> R) -> R {
-    egui::Frame::new().fill(Color32::WHITE).corner_radius(10)
-        .stroke(Stroke::new(1.0, Color32::from_black_alpha(15)))
+    let t = theme::current(ui.ctx());
+    egui::Frame::new().fill(t.bg_elevated).corner_radius(10)
+        .stroke(Stroke::new(1.0, t.border_subtle))
         .inner_margin(egui::Margin::symmetric(12, 0))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.spacing_mut().interact_size.y = 22.0;
-            ui.visuals_mut().text_edit_bg_color = Some(Color32::WHITE);
+            ui.visuals_mut().text_edit_bg_color = Some(t.bg_surface);
             contents(ui)
         }).inner
 }
@@ -4853,20 +4863,20 @@ fn preference_row<R>(ui: &mut Ui, height: f32, contents: impl FnOnce(&mut Ui) ->
 
 fn preference_divider(ui: &mut Ui) {
     let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-    ui.painter().hline(line.x_range(), line.center().y, Stroke::new(1.0, Color32::from_black_alpha(15)));
+    ui.painter().hline(line.x_range(), line.center().y, Stroke::new(1.0, theme::current(ui.ctx()).border_subtle));
 }
 
 #[cfg(target_os = "macos")]
-fn preference_title_bar(ui: &mut Ui, title: &str) -> bool {
+fn preference_title_bar(ui: &mut Ui, t: &Tokens, title: &str) -> bool {
     egui::Panel::top("preferences-title").exact_size(30.0).resizable(false).show_separator_line(false)
-        .frame(egui::Frame::new().fill(Color32::from_rgb(248, 248, 250))).show(ui, |ui| {
+        .frame(egui::Frame::new().fill(if t.dark { t.bg_surface } else { Color32::from_rgb(248, 248, 250) })).show(ui, |ui| {
             let bounds = ui.max_rect();
             let colors = [Color32::from_rgb(255, 95, 87), Color32::from_rgb(220, 220, 222), Color32::from_rgb(220, 220, 222)];
             for (index, color) in colors.into_iter().enumerate() {
                 ui.painter().circle_filled(pos2(bounds.left() + 18.0 + index as f32 * 20.0, bounds.center().y), 6.0, color);
             }
             widgets::paint_text(ui.painter(), bounds.center(), Align2::CENTER_CENTER, &tr(title),
-                font_semibold(13.0), Color32::from_rgb(58, 58, 60));
+                font_semibold(13.0), t.text_primary);
             let drag = Rect::from_min_max(bounds.left_top() + vec2(75.0, 0.0), bounds.right_bottom());
             if ui.interact(drag, ui.scope_id().with("preferences-move"), Sense::drag()).drag_started() {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
