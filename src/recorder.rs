@@ -77,10 +77,6 @@ fn download_url() -> Option<&'static str> {
         Some("https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz")
     } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
         Some("https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linuxarm64-gpl.tar.xz")
-    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        Some("https://www.osxexperts.net/ffmpeg80arm.zip")
-    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
-        Some("https://www.osxexperts.net/ffmpeg80intel.zip")
     } else {
         None
     }
@@ -251,7 +247,7 @@ pub fn recording_stem(prefix: &str, timestamp: bool, now: chrono::DateTime<chron
     }).take(64).collect();
     let cleaned = cleaned.trim_matches('.');
     let prefix = if cleaned.trim().is_empty() { "StudioRecord" } else { cleaned };
-    if timestamp { format!("{prefix} {}", now.format("%Y-%m-%d %H.%M.%S%.3f")) } else { prefix.into() }
+    if timestamp { format!("{prefix} {}", now.format("%Y-%m-%d %H.%M")) } else { prefix.into() }
 }
 
 pub struct RecordRequest {
@@ -523,7 +519,7 @@ mod tests {
         let now = chrono::Local::now();
         assert_eq!(super::recording_stem("..", false, now), "StudioRecord");
         assert_eq!(super::recording_stem("../שיעור:א", false, now), "_שיעור_א");
-        assert!(super::recording_stem("Lesson", true, now).starts_with("Lesson "));
+        assert_eq!(super::recording_stem("Lesson", true, now), format!("Lesson {}", now.format("%Y-%m-%d %H.%M")));
     }
 
     use super::*;

@@ -246,8 +246,8 @@ impl SceneKind {
         let (name, _, role) = self.details();
         Scene {
             name: tr(name).into_owned(),
-            layout: Layout::Full(role),
-            overlay: None,
+            layout: if self == Self::Camera { Layout::Full(role) } else { Layout::Pip { main: role, pip: Role::Camera } },
+            overlay: (self != Self::Camera).then(Overlay::default_scene_placement),
             window: (self == Self::Window).then(WindowSource::default),
             link_url: (self == Self::Link).then(String::new),
             overlay_hidden: false,
@@ -388,6 +388,10 @@ impl StudioApp {
             Settings { theme: if light { ThemeChoice::Light } else { ThemeChoice::Dark }, ..Default::default() }
         };
         let mut s = s;
+        if !s.record_audio {
+            s.record_audio = true;
+            s.mic_muted = true;
+        }
         if !live && std::env::var_os("STUDIO_RECORD_TEST_AUDIO").is_some() {
             s.record_screen_audio = true;
         }
@@ -1005,7 +1009,7 @@ impl StudioApp {
             self.settings_open = true;
             self.settings_tab = 1;
             self.selected_scene_row = index;
-            self.scene_editor = SceneEditor::Edit { index: Some(index), draft: scene.clone() };
+            self.scene_editor = SceneEditor::Edit { index: Some(index), draft: Scene { overlay: self.s.mix.shared_overlay.or(scene.overlay), ..scene.clone() } };
         }
     }
 
@@ -1026,7 +1030,9 @@ impl StudioApp {
         }
         let engine = self.engine.lock().clone();
         let Engine::Ready { path, encoder } = engine else {
-            self.toast("Recording needs the free FFmpeg engine — set it up in Output.".into(), None, true);
+            self.settings_tab = 4;
+            self.settings_open = true;
+            self.toast("Recording needs the free FFmpeg engine — set it up in Permissions.".into(), None, true);
             return;
         };
         let (w, h) = self.s.mix.size.dims();
@@ -1766,6 +1772,8 @@ impl StudioApp {
     }
 
     fn share_picker_window(&mut self, ctx: &egui::Context, t: &Tokens) {
+        #[cfg(target_os = "macos")]
+        if self.system_window_picker.is_some() { return; }
         let Some(mut picker) = self.share_picker.take() else { return };
         let can_capture = self.perm(PermKind::Screen) == PermStatus::Granted;
         if !picker.previews_started && self.live && can_capture {
@@ -2019,7 +2027,11 @@ impl StudioApp {
     #[cfg(target_os = "macos")]
     fn poll_system_window_picker(&mut self) {
         let Some((index, picker)) = &self.system_window_picker else { return };
-        let Ok(result) = picker.result.try_recv() else { return };
+        let result = match picker.result.try_recv() {
+            Ok(result) => result,
+            Err(crossbeam_channel::TryRecvError::Empty) => return,
+            Err(_) => Err(tr("Please select the window again").into_owned()),
+        };
         let index = *index;
         self.system_window_picker = None;
         match result {
@@ -2274,14 +2286,13 @@ impl StudioApp {
             }
         }
 
-        let colors = [t.accent, t.accent, t.danger];
+        let colors = [t.accent, t.accent];
         let active = [
             self.vcam.as_ref().is_some_and(|camera| matches!(camera.status(), VcamStatus::On { .. })),
             self.mixer.hold(),
-            self.s.mic_muted,
         ];
-        let labels = ["Live", "Standby", "Mic muted"];
-        let icons = [Some(Icon::Live), Some(Icon::Pause), None];
+        let labels = ["Live", "Standby"];
+        let icons = [Some(Icon::Live), Some(Icon::Pause)];
         let mut offset = 12.0;
         for index in 0..labels.len() {
             if active[index] {
@@ -2425,7 +2436,7 @@ impl StudioApp {
         egui::Frame::new().fill(Color32::from_rgb(241, 241, 243)).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.vertical_centered(|ui| {
-                ui.add_space(2.0);
+                ui.add_space(7.0);
                 let width = (ui.available_width().min(454.0) - 10.0) / SETTINGS_TABS.len() as f32;
                 ui.allocate_ui_with_layout(vec2(width * 6.0 + 10.0, 48.0), panel_direction(), |ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
@@ -2532,7 +2543,7 @@ impl StudioApp {
                 let status = self.perm(kind);
                 preference_permission(ui, t, (icon, color, title, detail), status == PermStatus::Granted, |ui| {
                     let label = if status == PermStatus::NotAsked || kind == PermKind::Screen && !self.screen_requested { "Allow" } else { "Open System Settings" };
-                    if widgets::button(ui, t, Variant::Outline, None, label, None, None, 22.0).clicked() {
+                    if widgets::button(ui, t, Variant::Outline, None, label, None, Some(142.0), 24.0).clicked() {
                         let ctx = ui.ctx().clone();
                         let first_screen_request = kind == PermKind::Screen && !self.screen_requested;
                         if first_screen_request { self.screen_requested = true; }
@@ -2552,7 +2563,7 @@ impl StudioApp {
             };
             preference_permission(ui, t, (Icon::Live, Color32::from_rgb(10, 132, 255), "Virtual camera extension",
                 &camera_detail), camera_for_calls, |ui| {
-                if widgets::button(ui, t, Variant::Outline, None, "Get driver", None, None, 22.0).clicked() {
+                if widgets::button(ui, t, Variant::Outline, None, "Get driver", None, Some(142.0), 24.0).clicked() {
                     let _ = open::that(if cfg!(target_os = "linux") { "https://github.com/umlaeute/v4l2loopback#install" }
                         else { "https://obsproject.com/download" });
                 }
@@ -2561,7 +2572,7 @@ impl StudioApp {
             preference_permission(ui, t, (Icon::Accessibility, Color32::from_rgb(94, 92, 230), "Accessibility",
                 "Previous and next in the shared window"), accessibility, |ui| {
                 #[cfg(target_os = "macos")]
-                if widgets::button(ui, t, Variant::Outline, None, "Open System Settings", None, None, 22.0).clicked() {
+                if widgets::button(ui, t, Variant::Outline, None, "Open System Settings", None, Some(142.0), 24.0).clicked() {
                     permissions::open_accessibility_settings();
                 }
             });
@@ -2576,12 +2587,13 @@ impl StudioApp {
                 };
                 preference_permission(ui, t, (Icon::Mic, Color32::from_rgb(10, 132, 255), "Virtual microphone",
                     &audio_detail), installed, |ui| {
-                    if widgets::button(ui, t, Variant::Outline, None, "Download BlackHole", None, None, 22.0).clicked() {
+                    if widgets::button(ui, t, Variant::Outline, None, "Download BlackHole", None, Some(142.0), 24.0).clicked() {
                         let _ = open::that("https://existential.audio/blackhole/");
                     }
                 });
             }
         });
+        self.recording_engine_controls(ui, t);
         preference_row(ui, 26.0, |ui| {
             widgets::label(ui, widgets::Txt::new("Some permissions take effect after reopening Studio Record.")
                 .font(font(11.5)).color(t.text_secondary));
@@ -3320,23 +3332,13 @@ impl StudioApp {
         let active = self.recording.is_some();
         let full = ui.available_width();
         widgets::caption(ui, t, "Recording audio");
+        let sel = self.s.mic.clone().unwrap_or_else(|| "System default".into());
+        let mut choice = self.s.mic.clone();
         widgets::row(ui, |ui| {
-            widgets::label(ui, widgets::Txt::new("Microphone").font(font_medium(13.0)).color(t.text_primary));
-            ui.with_layout(widgets::end(Align::Center), |ui| {
-                ui.add_enabled_ui(!active, |ui| {
-                    widgets::switch(ui, t, &mut self.s.record_audio)
-                        .accessible_name(tr("Record your voice with the video"))
-                        .on_hover_tr("Record your voice with the video");
-                });
-            });
-        });
-        if self.s.record_audio {
-            let sel = self.s.mic.clone().unwrap_or_else(|| "System default".into());
-            let mut choice = self.s.mic.clone();
             ui.add_enabled_ui(!active, |ui| {
                 egui::ComboBox::from_id_salt("mic")
                     .selected_text(widgets::Txt::new(sel).font(font(13.0)))
-                    .width(ui.available_width())
+                    .width((ui.available_width() - 58.0).max(90.0))
                     .truncate()
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut choice, None, widgets::Txt::new("System default"));
@@ -3347,6 +3349,14 @@ impl StudioApp {
                     .response
                     .accessible_name(tr("Microphone"));
             });
+            ui.with_layout(widgets::end(Align::Center), |ui| {
+                let mut enabled = !self.s.mic_muted;
+                if widgets::switch(ui, t, &mut enabled).accessible_name(tr("Microphone")).changed() {
+                    self.toggle_mute();
+                }
+            });
+        });
+        if self.s.record_audio {
             if choice != self.s.mic {
                 self.s.mic = choice;
                 if self.bridge.is_some() {
@@ -3365,26 +3375,14 @@ impl StudioApp {
                 self.setup_open = true;
             }
         }
-        let muted = self.s.mic_muted;
-        if widgets::button(
-            ui, t, if muted { Variant::AccentOutline } else { Variant::Ghost },
-            Some(if muted { Icon::MicOff } else { Icon::Mic }),
-            if muted { "Unmute microphone" } else { "Mute microphone" },
-            Some(if cfg!(target_os = "macos") { "⌃⌥M" } else { "Ctrl Alt M" }),
-            Some(full), 32.0,
-        ).clicked() {
-            self.toggle_mute();
-        }
-
         let supported = capture::screen_audio_supported();
         ui.separator();
         widgets::row(ui, |ui| {
             widgets::label(ui, widgets::Txt::new("Screen audio").font(font_medium(13.0)).color(t.text_primary));
             ui.with_layout(widgets::end(Align::Center), |ui| {
-                ui.add_enabled_ui(supported && !active, |ui| {
-                    widgets::switch(ui, t, &mut self.s.record_screen_audio)
-                        .accessible_name(tr("Record screen audio"))
-                        .on_hover_tr("Record screen audio");
+                ui.add_enabled_ui(supported, |ui| {
+                    let mut enabled = self.s.record_screen_audio && !self.s.screen_audio_muted;
+                    if widgets::switch(ui, t, &mut enabled).accessible_name(tr("Record screen audio")).changed() { self.toggle_screen_mute(); }
                 });
             });
         });
@@ -3403,13 +3401,6 @@ impl StudioApp {
                 ui, t, "Screen audio volume", &mut self.s.screen_audio_volume,
                 rec.and_then(|r| r.screen_audio.as_deref()), rec.is_some_and(Recording::is_paused),
             );
-            let muted = self.s.screen_audio_muted;
-            if widgets::button(
-                ui, t, if muted { Variant::AccentOutline } else { Variant::Ghost }, None,
-                if muted { "Unmute screen audio" } else { "Mute screen audio" }, None, Some(full), 32.0,
-            ).clicked() {
-                self.toggle_screen_mute();
-            }
         } else {
             widgets::label(ui, widgets::Txt::new("Include sound from the selected screen or window’s app.").font(font(12.0)).color(t.text_tertiary));
         }
@@ -3419,6 +3410,9 @@ impl StudioApp {
         ui.scope(|ui| {
             widgets::col(ui, |ui| widgets::label(ui, widgets::Txt::new(name).font(font(12.0)).color(t.text_secondary)));
             ui.spacing_mut().slider_width = (ui.available_width() - 64.0).max(48.0);
+            ui.spacing_mut().slider_rail_height = 5.0;
+            ui.visuals_mut().widgets.inactive.bg_fill = Color32::from_rgb(142, 142, 147);
+            ui.visuals_mut().selection.bg_fill = t.accent;
             let changed = ui.add(egui::Slider::new(volume, 0..=100).suffix("%").trailing_fill(true))
                 .accessible_name(tr(name))
                 .changed();
@@ -3440,50 +3434,59 @@ impl StudioApp {
         });
     }
 
-    fn output_card(&mut self, ui: &mut Ui, t: &Tokens) {
+    fn recording_engine_controls(&mut self, ui: &mut Ui, t: &Tokens) {
         let ctx = ui.ctx().clone();
-        widgets::card(ui, t, |ui| {
-            let engine = self.engine.lock().clone();
-            let full = ui.available_width();
-            match engine {
-                Engine::Looking => {
-                    widgets::label(ui, widgets::Txt::new("Checking the recording engine…").font(font(12.0)).color(t.text_tertiary));
-                }
-                Engine::Missing => {
-                    widgets::label(
-                        ui,
-                        widgets::Txt::new("Recording uses FFmpeg, a free video engine. It isn't on this computer yet.")
-                            .font(font(12.0))
-                            .color(t.text_secondary),
-                    );
-                    if widgets::button(ui, t, Variant::Outline, None, "Set up recording (≈80 MB)", None, Some(full), 32.0).clicked() {
-                        let msg = Arc::new(Mutex::new("Starting…".to_string()));
-                        *self.engine.lock() = Engine::Downloading(msg.clone());
-                        let e = self.engine.clone();
-                        let c2 = ctx.clone();
-                        std::thread::spawn(move || {
-                            let r = recorder::download_ffmpeg(msg);
-                            *e.lock() = match r {
-                                Ok(p) => {
-                                    let enc = recorder::pick_encoder(&p);
-                                    Engine::Ready { path: p, encoder: enc }
-                                }
-                                Err(err) => Engine::Failed(err),
-                            };
-                            c2.request_repaint();
-                        });
-                    }
-                }
-                Engine::Downloading(m) => {
-                    let m = m.lock().clone();
-                    widgets::label(ui, widgets::Txt::new(m).font(font(12.0)).color(t.text_secondary));
-                }
-                Engine::Failed(e) => {
-                    widgets::label(ui, widgets::Txt::new(trf("Setup failed: {}", &[&tr(&e)])).font(font(12.0)).color(t.danger));
-                }
-                Engine::Ready { .. } => {}
+        let engine = self.engine.lock().clone();
+        let full = ui.available_width();
+        match engine {
+            Engine::Looking => {
+                widgets::label(ui, widgets::Txt::new("Checking the recording engine…").font(font(12.0)).color(t.text_tertiary));
             }
+            Engine::Missing | Engine::Failed(_) => {
+                if cfg!(target_os = "macos") && ui.link(widgets::Txt::new("Get Studio Record with the recording engine")).clicked() {
+                    let _ = open::that("https://github.com/mbkaufman-ctrl/studio-record/releases/latest");
+                }
+                if let Engine::Failed(reason) = &engine { widgets::label(ui, widgets::Txt::new(tr(reason)).color(t.danger)); }
+                widgets::label(
+                    ui,
+                    widgets::Txt::new("Recording uses FFmpeg, a free video engine. It isn't on this computer yet.")
+                        .font(font(12.0))
+                        .color(t.text_secondary),
+                );
+                let label = if cfg!(target_os = "macos") { "Check installed engine" } else { "Install recording engine" };
+                if widgets::button(ui, t, Variant::Outline, None, label, None, Some(full), 32.0).clicked() {
+                    let msg = Arc::new(Mutex::new("Starting…".to_string()));
+                    *self.engine.lock() = Engine::Downloading(msg.clone());
+                    let e = self.engine.clone();
+                    let c2 = ctx.clone();
+                    std::thread::spawn(move || {
+                        let r = match recorder::find_ffmpeg() {
+                            Some(path) => Ok(path),
+                            None if cfg!(target_os = "macos") => Err("Install the current Studio Record release.".into()),
+                            None => recorder::download_ffmpeg(msg),
+                        };
+                        *e.lock() = match r {
+                            Ok(p) => {
+                                let enc = recorder::pick_encoder(&p);
+                                Engine::Ready { path: p, encoder: enc }
+                            }
+                            Err(err) => Engine::Failed(err),
+                        };
+                        c2.request_repaint();
+                    });
+                }
+            }
+            Engine::Downloading(m) => {
+                let m = m.lock().clone();
+                widgets::label(ui, widgets::Txt::new(m).font(font(12.0)).color(t.text_secondary));
+            }
+            Engine::Ready { .. } => {}
+        }
+    }
 
+    fn output_card(&mut self, ui: &mut Ui, t: &Tokens) {
+        widgets::card(ui, t, |ui| {
+            let full = ui.available_width();
             ui.add_space(S4);
             self.recording_audio_ui(ui, t);
             ui.add_space(S4);
@@ -3498,7 +3501,7 @@ impl StudioApp {
                 widgets::col(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     widgets::label(ui, widgets::Txt::new("Camera for calls").font(font_medium(14.0)).color(t.text_primary));
-                    widgets::label(ui, widgets::Txt::new("Teams, Meet and Zoom see this picture").font(font(12.0)).color(t.text_tertiary));
+                    if !on { widgets::label(ui, widgets::Txt::new("Teams, Meet and Zoom see this picture").font(font(12.0)).color(t.text_tertiary)); }
                 });
                 ui.with_layout(widgets::end(Align::Center), |ui| {
                     if widgets::switch(ui, t, &mut on).changed() {
@@ -3516,7 +3519,7 @@ impl StudioApp {
                             widgets::status_dot(ui, t.success, false);
                             widgets::label(
                                 ui,
-                                widgets::Txt::new(trf("Live. In your call, pick the camera \"{}\".", &[&target]))
+                                widgets::Txt::new(trf("Camera name: {}", &[&target]))
                                     .font(font(12.0))
                                     .color(t.text_secondary),
                             );
@@ -3570,7 +3573,7 @@ impl StudioApp {
                 widgets::col(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     widgets::label(ui, widgets::Txt::new("Audio for calls").font(font_medium(14.0)).color(t.text_primary));
-                    widgets::label(ui, widgets::Txt::new("Your voice through Studio Record, with Mute").font(font(12.0)).color(t.text_tertiary));
+                    if !bon { widgets::label(ui, widgets::Txt::new("Your voice through Studio Record, with Mute").font(font(12.0)).color(t.text_tertiary)); }
                 });
                 ui.with_layout(widgets::end(Align::Center), |ui| {
                     if widgets::switch(ui, t, &mut bon).changed() {
@@ -3584,7 +3587,7 @@ impl StudioApp {
                         let mic_name = audio_bridge_input_name(&dev);
                         widgets::row_wrapped(ui, |ui| {
                             widgets::status_dot(ui, t.success, false);
-                            widgets::label(ui, widgets::Txt::new(trf("Live. In your call, pick the microphone \"{}\".", &[&mic_name])).font(font(12.0)).color(t.text_secondary));
+                            widgets::label(ui, widgets::Txt::new(trf("Microphone name: {}", &[&mic_name])).font(font(12.0)).color(t.text_secondary));
                         });
                     }
                     BridgeStatus::Starting => {
@@ -3661,7 +3664,7 @@ impl StudioApp {
             preference_row(ui, 40.0, |ui| {
                 widgets::label(ui, widgets::Txt::new("File name"));
                 ui.with_layout(widgets::end(Align::Center), |ui| {
-                        ui.add_sized([200.0, 24.0], egui::TextEdit::singleline(&mut self.s.recording_prefix)
+                    ui.add(egui::TextEdit::singleline(&mut self.s.recording_prefix).desired_width(200.0).margin(egui::Margin::symmetric(6, 3))
                         .align(Align2::LEFT_CENTER).hint_text("StudioRecord"));
                 });
             });
@@ -3675,10 +3678,7 @@ impl StudioApp {
             });
         });
         let sample_time = ui.data_mut(|data| *data.get_temp_mut_or_insert_with(egui::Id::new("filename-example-time"), chrono::Local::now));
-        let mut example = recorder::recording_stem(&self.s.recording_prefix, false, sample_time);
-        if self.s.recording_timestamp {
-            example.push_str(&sample_time.format(" %Y-%m-%d %H.%M").to_string());
-        }
+        let example = recorder::recording_stem(&self.s.recording_prefix, self.s.recording_timestamp, sample_time);
         preference_row(ui, 40.0, |ui| {
             widgets::label(ui, widgets::Txt::new(trf("Example file name: {}", &[&format!("{example}.mp4")]))
                 .font(mono(11.0)).color(t.text_secondary));
@@ -3717,18 +3717,25 @@ impl StudioApp {
                         .accessible_name(tr("Panel opacity"));
                 });
             });
-            let selected = usize::from(self.s.mix.transition == Transition::Fade);
-            if let Some(transition) = widgets::preference_segments(ui, t, "panel-transition",
-                &["Cut", "Quick fade"], selected, ui.available_width())
-            {
-                self.s.mix.transition = if transition == 0 { Transition::Cut } else { Transition::Fade };
-                self.push_mix_settings();
-            }
+            preference_divider(ui);
+            preference_row(ui, 42.0, |ui| {
+                widgets::label(ui, widgets::Txt::new("Scene transition"));
+                ui.with_layout(widgets::end(Align::Center), |ui| {
+                    let selected = usize::from(self.s.mix.transition == Transition::Fade);
+                    if let Some(transition) = widgets::preference_segments(ui, t, "panel-transition",
+                        &["Cut", "Quick fade"], selected, 160.0)
+                    {
+                        self.s.mix.transition = if transition == 0 { Transition::Cut } else { Transition::Fade };
+                        self.push_mix_settings();
+                    }
+                });
+            });
         });
         ui.add_space(S8);
         widgets::caption(ui, t, "Panel buttons");
         preference_group(ui, |ui| {
-            for (visible, label) in self.s.panel_buttons.iter_mut().zip(PANEL_BUTTONS) {
+            for (index, (visible, label)) in self.s.panel_buttons.iter_mut().zip(PANEL_BUTTONS).enumerate() {
+                if index > 0 { preference_divider(ui); }
                 preference_row(ui, 32.0, |ui| {
                     widgets::label(ui, widgets::Txt::new(label));
                     ui.with_layout(widgets::end(Align::Center), |ui| widgets::switch(ui, t, visible).accessible_name(tr(label)));
@@ -3773,7 +3780,7 @@ impl StudioApp {
                             self.selected_scene_row = index;
                         }
                         if number.double_clicked() {
-                            editor = SceneEditor::Edit { index: Some(index), draft: scene.clone() };
+                            editor = SceneEditor::Edit { index: Some(index), draft: Scene { overlay: self.s.mix.shared_overlay.or(scene.overlay), ..scene.clone() } };
                         }
                         let rename = ui.add(egui::TextEdit::singleline(&mut scene.name)
                             .desired_width((ui.available_width() - 320.0).clamp(75.0, 215.0))
@@ -3801,7 +3808,7 @@ impl StudioApp {
                             }
                         } else if widgets::button(ui, t, Variant::Outline, Some(icon), label, None, Some(165.0), 26.0).clicked() {
                             self.selected_scene_row = index;
-                            editor = SceneEditor::Edit { index: Some(index), draft: scene.clone() };
+                            editor = SceneEditor::Edit { index: Some(index), draft: Scene { overlay: self.s.mix.shared_overlay.or(scene.overlay), ..scene.clone() } };
                         }
                         ui.add_space(6.0);
                         if ui.add_enabled_ui(can_remove, |ui| {
@@ -3892,7 +3899,9 @@ impl StudioApp {
         for kind in SceneKind::ALL {
             let (label, icon, _) = kind.details();
             if widgets::button(ui, t, Variant::Outline, Some(icon), label, None, Some(ui.available_width()), 44.0).clicked() {
-                return SceneEditor::Edit { index: None, draft: kind.draft() };
+                let mut draft = kind.draft();
+                draft.overlay = self.s.mix.shared_overlay.or(draft.overlay);
+                return SceneEditor::Edit { index: None, draft };
             }
         }
         if widgets::button(ui, t, Variant::Ghost, None, "Cancel", None, None, 32.0).clicked() {
@@ -3930,7 +3939,7 @@ impl StudioApp {
                 _ => {}
             }
             if matches!(draft.layout, Layout::Pip { pip: Role::Camera, .. }) {
-                let mut overlay = self.s.mix.shared_overlay.or(draft.overlay).unwrap_or_else(Overlay::default_scene_placement);
+                let mut overlay = draft.overlay.unwrap_or_else(Overlay::default_scene_placement);
                 let selected = usize::from(overlay.shape == PipShape::Circle);
                 if let Some(index) = widgets::segmented(ui, t, "draft-shape", &["Rounded square", "Circle"], selected, ui.available_width()) {
                     overlay.shape = if index == 0 { PipShape::Square } else { PipShape::Circle };
@@ -5552,9 +5561,9 @@ mod scene_editor_tests {
 
         let choices = SceneKind::ALL.map(SceneKind::draft);
         assert_eq!(choices[0].layout, Layout::Full(Role::Camera));
-        assert_eq!(choices[1].layout, Layout::Full(Role::Screen));
+        assert_eq!(choices[1].layout, Layout::Pip { main: Role::Screen, pip: Role::Camera });
         assert_eq!(choices[1].window, Some(WindowSource::default()));
-        assert_eq!(choices[2].layout, Layout::Full(Role::Link));
+        assert_eq!(choices[2].layout, Layout::Pip { main: Role::Link, pip: Role::Camera });
         assert_eq!(choices[2].link_url.as_deref(), Some(""));
 
         for editor in [SceneEditor::List, SceneEditor::ChooseType,

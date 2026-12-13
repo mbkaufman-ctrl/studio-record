@@ -13,14 +13,15 @@ cargo build --locked --release
 APP="dist/Studio Record.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp target/release/studio-record "$APP/Contents/MacOS/studio-record"
+cp "${CARGO_TARGET_DIR:-target}/release/studio-record" "$APP/Contents/MacOS/studio-record"
 cp packaging/macos/Info.plist "$APP/Contents/Info.plist"
 # The icon Finder and the Dock show (scripts/make-app-icon.sh).
 cp packaging/macos/icon/Assets.car packaging/macos/icon/AppIcon.icns "$APP/Contents/Resources/"
 mkdir -p "$APP/Contents/Resources/Licenses"
 cp LICENSE-MIT LICENSE-APACHE assets/fonts/*-OFL.txt "$APP/Contents/Resources/Licenses/"
-# Optional: ship FFmpeg inside the app so recording works with no setup.
-if [ -n "$BUNDLE_FFMPEG" ] && [ -x "$BUNDLE_FFMPEG" ]; then cp "$BUNDLE_FFMPEG" "$APP/Contents/Resources/ffmpeg"; fi
+# Keep native executable code in Contents/MacOS so nested signing and notarization cover it.
+ENGINE="$APP/Contents/MacOS/ffmpeg"
+scripts/build-recording-engine.sh "$ENGINE" "$APP/Contents/Resources/Licenses/FFmpeg"
 
 # Optional: in-app updates. SPARKLE_FRAMEWORK points at Sparkle.framework from
 # the official Sparkle release; SPARKLE_PUBLIC_ED_KEY is the base64 EdDSA
@@ -48,6 +49,13 @@ fi
 if [ -z "$SIGN_IDENTITY" ] && security find-identity -p codesigning | grep -q '"Studio Record Local Development"'; then
   SIGN_IDENTITY="Studio Record Local Development"
 fi
+codesign --force --options runtime "${SIGN_TIMESTAMP:---timestamp=none}" --sign "${SIGN_IDENTITY:--}" "$ENGINE"
+# Exercise stdin, the recording container and the final MP4 remux before publishing.
+smoke=$(mktemp -d)
+trap 'rm -rf "$smoke"' EXIT
+dd if=/dev/zero bs=16384 count=3 2>/dev/null | "$ENGINE" -v error -f rawvideo -pixel_format rgba -video_size 64x64 -i - -c:v mpeg4 "$smoke/video.mkv"
+"$ENGINE" -v error -i "$smoke/video.mkv" -c copy "$smoke/recording.mp4"
+"$ENGINE" -v error -xerror -i "$smoke/recording.mp4" -f null -
 # Sparkle's nested code is signed inside-out, each piece on its own and never
 # with the app's entitlements or --deep (sparkle-project.org/documentation/sandboxing).
 if [ -d "$SPARKLE" ]; then

@@ -118,6 +118,7 @@ mod mac {
         pub slot: FrameSlot,
         pub fps: Arc<Mutex<FpsMeter>>,
         pending: Arc<AtomicBool>,
+        snapshot_pixel_scale: Arc<Mutex<Option<f64>>>,
         last_snap: Instant,
         shown: bool,
         pub url: String,
@@ -165,6 +166,7 @@ mod mac {
                     slot: FrameSlot::default(),
                     fps: Arc::new(Mutex::new(FpsMeter::default())),
                     pending: Arc::new(AtomicBool::new(false)),
+                    snapshot_pixel_scale: Default::default(),
                     last_snap: Instant::now(),
                     shown: false,
                     url: String::new(),
@@ -313,11 +315,14 @@ mod mac {
                 let bounds: NSRect = msg_send![&*self.web, bounds];
                 cfg.setRect(bounds);
                 let backing_scale = self.window.backingScaleFactor().max(1.0);
-                let snapshot_points = f64::from(self.max_width) / backing_scale;
+                let measured_scale = self.snapshot_pixel_scale.clone();
+                let snapshot_points = f64::from(self.max_width) / measured_scale.lock().unwrap_or(backing_scale);
                 cfg.setSnapshotWidth(Some(&NSNumber::new_f64(snapshot_points)));
                 let block = block2::RcBlock::new(move |img: *mut NSImage, _err: *mut NSError| {
                     if let Some(img) = img.as_ref() {
                         if let Some(f) = image_to_frame(img) {
+                            // Off-screen and external displays may render at a different scale.
+                            *measured_scale.lock() = Some((f64::from(f.width) / snapshot_points).clamp(1.0, 4.0));
                             slot.put(f);
                             fps.lock().tick();
                         }
