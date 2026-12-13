@@ -234,22 +234,48 @@ pub fn microphone(
         use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
         use cpal::Sample;
 
-        let host = cpal::default_host();
-        let device = match mic {
-            Some(name) => host.input_devices().ok().and_then(|mut devices| {
-                devices.find(|device| device.description().is_ok_and(|d| d.name() == name))
-            }),
-            None => host.default_input_device(),
-        }
-        .ok_or("No microphone found.")?;
+        // Find the chosen microphone again on every (re)connection: a USB microphone that
+        // drops out comes back as a new device, and the old handle never works again.
+        let find_device = |mic: &Option<String>| {
+            let host = cpal::default_host();
+            let named = mic.as_ref().and_then(|name| {
+                host.input_devices().ok().and_then(|mut devices| {
+                    devices.find(|device| device.description().is_ok_and(|d| d.name() == *name))
+                })
+            });
+            named.or_else(|| host.default_input_device())
+        };
+        let device = find_device(&mic).ok_or("No microphone found.")?;
         let config = device
             .default_input_config()
             .map_err(|error| error.to_string())?;
+        // The file keeps the format the recording started with. If the microphone later
+        // runs at another rate (Zoom often switches it when a meeting starts), its samples
+        // are converted instead of forcing the device back and fighting the call.
         let channels = config.channels();
         let rate = config.sample_rate();
         let writer = Arc::new(Mutex::new(path.as_deref().map(|path| wav_writer(path, channels, rate)).transpose()?));
         let first = Arc::new(Mutex::new(None));
+        let mut device = Some(device);
+        let mut config = Some(config);
         while !stop.load(Relaxed) {
+            let Some(device) = device.take().or_else(|| find_device(&mic)) else {
+                track.fail("Microphone disconnected. Waiting for it to return.".into());
+                std::thread::sleep(Duration::from_millis(500));
+                continue;
+            };
+            let config = match config.take().map_or_else(|| device.default_input_config(), Ok) {
+                Ok(config) => config,
+                Err(error) => {
+                    track.fail(error.to_string());
+                    std::thread::sleep(Duration::from_millis(500));
+                    continue;
+                }
+            };
+            let mut adapt = Adapter::new(config.channels(), config.sample_rate(), channels, rate);
+            let input_channels = config.channels();
+            let input_rate = config.sample_rate();
+            let mut converted = Vec::new();
             let (sink, first_sample, report) = (writer.clone(), first.clone(), track.clone());
             let last_callback = Arc::new(Mutex::new(Instant::now()));
             let heartbeat = last_callback.clone();
@@ -263,8 +289,9 @@ pub fn microphone(
                 if paused.load(Relaxed) || stop_on_write_error.load(Relaxed) || samples.len() == 0 {
                     return;
                 }
-                let buffer_length =
-                    Duration::from_secs_f64(samples.len() as f64 / (channels as f64 * rate as f64));
+                let buffer_length = Duration::from_secs_f64(
+                    samples.len() as f64 / (input_channels as f64 * input_rate as f64),
+                );
                 let start = Instant::now().checked_sub(buffer_length).unwrap_or(t0);
                 let position = record_position(t0, start, &pauses);
                 let offset = *first_sample.lock().get_or_insert(position);
@@ -283,7 +310,9 @@ pub fn microphone(
                         }
                     }
                 }
-                if let Err(error) = report.write(output.as_mut(), samples) {
+                converted.clear();
+                adapt.push(samples, &mut converted);
+                if let Err(error) = report.write(output.as_mut(), converted.iter().copied()) {
                     report.fail(error);
                     stop_on_write_error.store(true, Relaxed);
                 }
@@ -291,8 +320,12 @@ pub fn microphone(
             let restart_on_error = restart.clone();
             let status = track.clone();
             let on_error = move |error: cpal::Error| {
-                // Core Audio reports a missed processing deadline even if the next buffer arrives normally.
-                if error.kind() == cpal::ErrorKind::Xrun {
+                // These leave the stream running: a missed processing deadline (the next buffer
+                // arrives normally), a reroute of the default input, or no real-time priority.
+                if matches!(
+                    error.kind(),
+                    cpal::ErrorKind::Xrun | cpal::ErrorKind::DeviceChanged | cpal::ErrorKind::RealtimeDenied
+                ) {
                     return;
                 }
                 status.fail(error.to_string());
@@ -348,6 +381,67 @@ pub fn microphone(
         }
         Ok(offset.map(|offset| TrackFile { path, offset }))
     })
+}
+
+/// Converts interleaved microphone samples to the channel count and rate of the file.
+struct Adapter {
+    in_channels: usize,
+    out_channels: usize,
+    step: f64,
+    phase: f64,
+    previous: Option<Vec<f32>>,
+    frame: Vec<f32>,
+}
+
+impl Adapter {
+    fn new(in_channels: u16, in_rate: u32, out_channels: u16, out_rate: u32) -> Self {
+        Self {
+            in_channels: usize::from(in_channels.max(1)),
+            out_channels: usize::from(out_channels.max(1)),
+            step: f64::from(in_rate.max(1)) / f64::from(out_rate.max(1)),
+            phase: 0.0,
+            previous: None,
+            frame: Vec::new(),
+        }
+    }
+
+    /// Maps one input frame to the output channel layout.
+    fn map(&self, input: &[f32], out: &mut Vec<f32>) {
+        out.clear();
+        if self.out_channels == 1 {
+            out.push(input.iter().sum::<f32>() / input.len() as f32);
+        } else {
+            out.extend((0..self.out_channels).map(|c| input[c.min(input.len() - 1)]));
+        }
+    }
+
+    fn push(&mut self, samples: &mut dyn Iterator<Item = f32>, out: &mut Vec<f32>) {
+        let mut mapped = Vec::with_capacity(self.out_channels);
+        loop {
+            self.frame.clear();
+            self.frame.extend((&mut *samples).take(self.in_channels));
+            if self.frame.len() < self.in_channels {
+                return;
+            }
+            self.map(&self.frame, &mut mapped);
+            if (self.step - 1.0).abs() < 1e-9 {
+                out.extend_from_slice(&mapped);
+                continue;
+            }
+            let Some(previous) = self.previous.as_mut() else {
+                self.previous = Some(mapped.clone());
+                continue;
+            };
+            // Linear interpolation between the previous and the current input frame.
+            while self.phase < 1.0 {
+                let t = self.phase as f32;
+                out.extend(previous.iter().zip(&mapped).map(|(a, b)| a + (b - a) * t));
+                self.phase += self.step;
+            }
+            self.phase -= 1.0;
+            previous.copy_from_slice(&mapped);
+        }
+    }
 }
 
 pub fn screen(
@@ -419,10 +513,10 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "macos")]
-    #[ignore = "captures the default microphone for two minutes and checks the final ten seconds"]
+    #[ignore = "captures a microphone for two minutes and checks the final ten seconds; set STUDIO_TEST_MIC to its name if the default input is virtual"]
     fn microphone_delivers_samples_after_ninety_seconds() {
         let path = std::env::temp_dir().join(format!("studio-mic-long-{}.wav", std::process::id()));
-        let capture = microphone(None, Some(path.clone()), Instant::now(), Arc::default(),
+        let capture = microphone(std::env::var("STUDIO_TEST_MIC").ok(), Some(path.clone()), Instant::now(), Arc::default(),
             Arc::default(), InputTrack::new(100, Arc::default()));
         std::thread::sleep(Duration::from_secs(120));
         let file = capture.finish().expect("microphone did not produce a track");
@@ -435,6 +529,34 @@ mod tests {
         std::fs::remove_file(path).unwrap();
         assert!(frames >= 118 * rate, "only {frames} microphone frames at {rate} Hz");
         assert!(audible, "no microphone signal in the last ten seconds");
+    }
+
+    #[test]
+    fn microphone_rate_change_keeps_the_recording_in_its_original_format() {
+        // Same format passes through untouched.
+        let mut same = Adapter::new(2, 48_000, 2, 48_000);
+        let mut out = Vec::new();
+        same.push(&mut [0.1, 0.2, 0.3, 0.4].into_iter(), &mut out);
+        assert_eq!(out, [0.1, 0.2, 0.3, 0.4]);
+
+        // A mono 16 kHz microphone (as Zoom may switch it to) fills a stereo 48 kHz file
+        // with three output frames per input frame, split across callbacks.
+        let mut zoom = Adapter::new(1, 16_000, 2, 48_000);
+        let mut out = Vec::new();
+        let input: Vec<f32> = (0..1600).map(|i| (i as f32 / 1600.0)).collect();
+        zoom.push(&mut input[..800].iter().copied(), &mut out);
+        zoom.push(&mut input[800..].iter().copied(), &mut out);
+        let frames = out.len() / 2;
+        assert!((4790..=4800).contains(&frames), "{frames} frames");
+        assert!(out.chunks(2).all(|f| f[0] == f[1]));
+        assert!(out.windows(2).step_by(2).all(|w| w[1] >= w[0] - 1e-6));
+
+        // A stereo 44.1 kHz microphone into a mono 48 kHz file.
+        let mut down = Adapter::new(2, 44_100, 1, 48_000);
+        let mut out = Vec::new();
+        down.push(&mut std::iter::repeat_n([0.2f32, 0.6], 4410).flatten(), &mut out);
+        assert!((4790..=4801).contains(&out.len()), "{} frames", out.len());
+        assert!(out.iter().all(|s| (s - 0.4).abs() < 1e-6));
     }
 
     #[test]
