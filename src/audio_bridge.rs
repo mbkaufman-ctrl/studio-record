@@ -5,13 +5,14 @@
 //! Virtual devices: BlackHole (macOS), VB-CABLE (Windows), a PulseAudio /
 //! PipeWire null sink (Linux). Any output device can be chosen.
 
+use crate::call_app::Listener;
 use crate::recording_audio::{ScreenSamples, SCREEN_RATE};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const VIRTUAL_HINTS: [&str; 8] = ["blackhole", "vb-audio", "cable input", "loopback", "soundflower", "null", "virtual", "studio record"];
 
@@ -56,6 +57,8 @@ pub struct AudioBridge {
     stop: Arc<AtomicBool>,
     pub status: Arc<Mutex<BridgeStatus>>,
     pub level: Arc<AtomicU32>,
+    /// The app listening to the virtual microphone: the call.
+    pub call: Arc<Mutex<Option<Listener>>>,
 }
 
 impl AudioBridge {
@@ -63,13 +66,14 @@ impl AudioBridge {
         let stop = Arc::new(AtomicBool::new(false));
         let status = Arc::new(Mutex::new(BridgeStatus::Starting));
         let level = Arc::new(AtomicU32::new(0));
-        let (s2, st2, l2) = (stop.clone(), status.clone(), level.clone());
+        let call = Arc::new(Mutex::new(None));
+        let (s2, st2, l2, c2) = (stop.clone(), status.clone(), level.clone(), call.clone());
         let _ = std::thread::Builder::new().name("audio bridge".into()).spawn(move || {
-            if let Err(e) = run(mic, &output, muted, audio, &s2, &st2, l2) {
+            if let Err(e) = run(mic, &output, muted, audio, &s2, &st2, l2, &c2) {
                 *st2.lock() = BridgeStatus::Error(e);
             }
         });
-        AudioBridge { stop, status, level }
+        AudioBridge { stop, status, level, call }
     }
 
     pub fn status(&self) -> BridgeStatus {
@@ -88,7 +92,8 @@ fn find(host: &cpal::Host, name: &str, input: bool) -> Option<cpal::Device> {
     list.into_iter().find(|d| d.description().map(|x| x.name() == name).unwrap_or(false))
 }
 
-fn run(mic: Option<String>, output: &str, muted: Arc<AtomicBool>, audio: CallAudio, stop: &AtomicBool, status: &Mutex<BridgeStatus>, level: Arc<AtomicU32>) -> Result<(), String> {
+#[allow(clippy::too_many_arguments)]
+fn run(mic: Option<String>, output: &str, muted: Arc<AtomicBool>, audio: CallAudio, stop: &AtomicBool, status: &Mutex<BridgeStatus>, level: Arc<AtomicU32>, call: &Mutex<Option<Listener>>) -> Result<(), String> {
     let host = cpal::default_host();
     let safe_input = |device: &cpal::Device| device.description().is_ok_and(|description| {
         let name = description.name();
@@ -221,10 +226,35 @@ fn run(mic: Option<String>, output: &str, muted: Arc<AtomicBool>, audio: CallAud
     in_stream.play().map_err(|e| e.to_string())?;
     out_stream.play().map_err(|e| e.to_string())?;
     *status.lock() = BridgeStatus::On(output.to_string());
+    let mut next_check = Instant::now();
     while !stop.load(Ordering::SeqCst) {
+        if Instant::now() >= next_check {
+            next_check = Instant::now() + Duration::from_secs(1);
+            let mut listeners = crate::call_app::listeners(output);
+            // Prefer a listener with a bundle ID: it names the app family.
+            listeners.sort_by_key(|listener| listener.bundle.is_empty());
+            let found = listeners.into_iter().next();
+            let mut current = call.lock();
+            // A call app may stop reading while it's muted. Keep treating it
+            // as the call until another app listens or it quits, so its sound
+            // never leaks back for the moment it takes to notice it again.
+            if found.is_some() || current.as_ref().is_some_and(|app| !process_alive(app.pid)) {
+                *current = found;
+            }
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn process_alive(pid: i32) -> bool {
+    unsafe { libc::kill(pid, 0) == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) }
+}
+
+#[cfg(not(unix))]
+fn process_alive(_pid: i32) -> bool {
+    false
 }
 
 fn finite_sample(value: f32) -> f32 {

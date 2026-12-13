@@ -8,6 +8,7 @@
 
 mod app;
 mod audio_bridge;
+mod call_app;
 mod capture;
 mod frame;
 mod i18n;

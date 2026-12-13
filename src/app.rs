@@ -1,6 +1,7 @@
 //! The studio window.
 
 use crate::audio_bridge::{self, AudioBridge, BridgeStatus};
+use crate::call_app;
 use crate::link::{self, LinkPage};
 use crate::permissions::{self, Kind as PermKind, Status as PermStatus};
 use crate::capture::{self, CaptureHandle, CaptureOptions, DeviceInfo, DeviceKind, DeviceWatcher, Permission, SourceState};
@@ -341,6 +342,12 @@ pub struct StudioApp {
     #[cfg(target_os = "macos")]
     system_audio_retry: Instant,
     screen_audio_feed: ScreenAudioFeed,
+    /// Screen audio for the call: everything except the call app itself.
+    #[cfg(target_os = "macos")]
+    call_audio: Option<(CaptureHandle, Option<call_app::Listener>)>,
+    call_audio_feed: ScreenAudioFeed,
+    /// The call app and its short name, shown on the Live button.
+    call_app: Option<(call_app::Listener, Option<String>)>,
     call_screen_audible: Arc<AtomicBool>,
     call_screen_volume: Arc<AtomicU8>,
     call_mic_volume: Arc<AtomicU8>,
@@ -510,6 +517,10 @@ impl StudioApp {
             #[cfg(target_os = "macos")]
             system_audio_retry: Instant::now(),
             screen_audio_feed: ScreenAudioFeed::default(),
+            #[cfg(target_os = "macos")]
+            call_audio: None,
+            call_audio_feed: ScreenAudioFeed::default(),
+            call_app: None,
             call_screen_audible: Arc::new(AtomicBool::new(false)),
             call_screen_volume: Arc::new(AtomicU8::new(100)),
             call_mic_volume: Arc::new(AtomicU8::new(100)),
@@ -653,6 +664,36 @@ impl StudioApp {
         self.s.device_for(role)
     }
 
+    /// Keeps the call's screen audio leaving out the app that is the call.
+    #[cfg(target_os = "macos")]
+    fn ensure_call_audio(&mut self, enabled: bool) {
+        let listener = self.bridge.as_ref().and_then(|bridge| bridge.call.lock().clone());
+        if self.call_app.as_ref().map(|(app, _)| app) != listener.as_ref() {
+            self.call_app = listener.map(|listener| {
+                let apps = call_app::running_apps();
+                let name = call_app::short_name(&apps, &call_app::family(&apps, &listener));
+                (listener, name)
+            });
+        }
+        let listener = self.call_app.as_ref().map(|(app, _)| app.clone());
+        if !enabled || self.bridge.is_none() {
+            self.call_audio = None;
+            return;
+        }
+        if self.call_audio.as_ref().is_some_and(|(handle, call)| matches!(handle.state(), SourceState::Error(_)) || *call != listener) {
+            let failed = self.call_audio.as_ref().is_some_and(|(handle, _)| matches!(handle.state(), SourceState::Error(_)));
+            self.call_audio = None;
+            if failed {
+                self.system_audio_retry = Instant::now() + Duration::from_secs(4);
+            }
+        }
+        if self.call_audio.is_none() && Instant::now() >= self.system_audio_retry {
+            if let Some(display) = self.devices.iter().find(|d| d.kind == DeviceKind::Display) {
+                self.call_audio = Some((capture::mac::open_call_audio(display, self.call_audio_feed.clone(), listener.clone()), listener));
+            }
+        }
+    }
+
     fn ensure_sources(&mut self) {
         if !self.live {
             return;
@@ -668,6 +709,7 @@ impl StudioApp {
                 && self.perm(PermKind::Screen) == PermStatus::Granted && capture::screen_audio_supported();
             if !enabled {
                 self.system_audio = None;
+                self.call_audio = None;
             } else {
                 if self.system_audio.as_ref().is_some_and(|h| matches!(h.state(), SourceState::Error(_))) {
                     self.system_audio = None;
@@ -679,6 +721,7 @@ impl StudioApp {
                     }
                 }
             }
+            self.ensure_call_audio(enabled);
         }
         let opts = self.capture_opts();
         let roles: &[Role] = if cfg!(target_os = "macos") { &Role::DEVICES } else { &[Role::Camera, Role::Screen, Role::Tablet, Role::Link] };
@@ -892,7 +935,7 @@ impl StudioApp {
 
     fn toggle_bridge(&mut self) {
         if self.bridge.take().is_some() {
-            self.screen_audio_feed.disconnect_bridge();
+            self.call_audio_feed.disconnect_bridge();
             self.s.bridge_on = false;
         } else if !self.start_call_audio() {
             self.toast("Install a virtual microphone first (BlackHole on Mac, VB-CABLE on Windows) — see Setup check.".into(), None, true);
@@ -926,7 +969,7 @@ impl StudioApp {
         };
         self.s.bridge_output = Some(out.clone());
         let (send, screen) = crossbeam_channel::bounded(12);
-        self.screen_audio_feed.connect_bridge(send);
+        self.call_audio_feed.connect_bridge(send);
         self.bridge = Some(AudioBridge::start(self.s.mic.clone(), out, self.mic_muted.clone(), audio_bridge::CallAudio {
             screen,
             screen_audible: self.call_screen_audible.clone(),
@@ -1075,7 +1118,7 @@ impl StudioApp {
             self.s.vcam_on_launch = false;
             self.bridge = None;
             self.s.bridge_on = false;
-            self.screen_audio_feed.disconnect_bridge();
+            self.call_audio_feed.disconnect_bridge();
             return;
         }
         let (w, h) = self.s.mix.size.dims();
@@ -1190,12 +1233,12 @@ impl StudioApp {
                 processes.sort_unstable();
                 if processes != self.zoom_processes {
                     self.zoom_processes = processes;
-                    self.system_audio = None;
+                    self.call_audio = None;
                 }
             }
             if previous.get(&PermKind::Microphone) != self.perms.get(&PermKind::Microphone) {
                 self.bridge = None;
-                self.screen_audio_feed.disconnect_bridge();
+                self.call_audio_feed.disconnect_bridge();
             }
             if self.audio_scan_at.elapsed() >= Duration::from_secs(5) {
                 self.scan_audio();
@@ -1208,7 +1251,7 @@ impl StudioApp {
             self.outputs = outputs;
             if (changed || self.s.bridge_on && self.bridge.is_none()) && (self.s.bridge_on || self.vcam.is_some()) {
                 self.bridge = None;
-                self.screen_audio_feed.disconnect_bridge();
+                self.call_audio_feed.disconnect_bridge();
                 if !self.start_call_audio() && self.vcam.is_some() {
                     self.toast("Set up BlackHole in Permissions to send audio to Zoom.".into(), None, true);
                 }
@@ -4426,8 +4469,14 @@ impl StudioApp {
         let screen = !self.s.record_screen_audio || self.s.screen_audio_muted;
         let video = self.s.camera_on;
         let live = self.vcam.as_ref().map(|camera| camera.status());
+        // While live, the button names the call app, if the name fits.
+        let call_name = self.call_app.as_ref().and_then(|(_, name)| name.as_deref()).filter(|name| {
+            let painter = ui.painter();
+            widgets::text_galley(painter, name, font_semibold(9.5), Color32::WHITE).size().x
+                <= transport_width(0, height, false) - widgets::TILE_CAPTION_INSET
+        });
         let live_label = match live {
-            Some(VcamStatus::On { .. }) => "Live",
+            Some(VcamStatus::On { .. }) => call_name.unwrap_or("Live"),
             Some(VcamStatus::Starting) => "Connecting",
             _ => "Go live",
         };
