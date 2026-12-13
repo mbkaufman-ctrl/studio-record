@@ -161,14 +161,20 @@ pub fn switch(ui: &mut Ui, t: &Tokens, on: &mut bool) -> Response {
 
 /// A row of equal segments. Returns the clicked index.
 pub fn segmented(ui: &mut Ui, t: &Tokens, id: &str, options: &[&str], selected: usize, width: f32) -> Option<usize> {
-    segmented_with_height(ui, t, id, options, selected, vec2(width, 28.0))
+    segmented_with_height(ui, t, id, options, selected, vec2(width, 28.0), &[])
 }
 
 pub fn preference_segments(ui: &mut Ui, t: &Tokens, id: &str, options: &[&str], selected: usize, width: f32) -> Option<usize> {
-    segmented_with_height(ui, t, id, options, selected, vec2(width, 24.0))
+    segmented_with_height(ui, t, id, options, selected, vec2(width, 24.0), &[])
 }
 
-fn segmented_with_height(ui: &mut Ui, t: &Tokens, id: &str, options: &[&str], selected: usize, size: egui::Vec2) -> Option<usize> {
+/// Like `preference_segments`, but options whose `enabled` entry is false are
+/// greyed out and can't be chosen.
+pub fn preference_segments_enabled(ui: &mut Ui, t: &Tokens, id: &str, options: &[&str], selected: usize, width: f32, enabled: &[bool]) -> Option<usize> {
+    segmented_with_height(ui, t, id, options, selected, vec2(width, 24.0), enabled)
+}
+
+fn segmented_with_height(ui: &mut Ui, t: &Tokens, id: &str, options: &[&str], selected: usize, size: egui::Vec2, enabled: &[bool]) -> Option<usize> {
     let (width, h) = (size.x, size.y);
     let (rect, _) = ui.allocate_exact_size(vec2(width, h), Sense::hover());
     let p = ui.painter().clone();
@@ -184,12 +190,16 @@ fn segmented_with_height(ui: &mut Ui, t: &Tokens, id: &str, options: &[&str], se
     p.rect(sel, CornerRadius::same(R_SM), t.bg_elevated, Stroke::new(1.0, t.border_default), StrokeKind::Inside);
     for (i, label) in options.iter().enumerate() {
         let r = Rect::from_min_size(pos2(rect.left() + 2.0 + pos(i) as f32 * seg_w, rect.top() + 2.0), vec2(seg_w, h - 4.0));
-        let resp = ui.interact(r, egui::Id::unique(id).with(i), Sense::click())
-            .accessible_name(i18n::tr(label)).on_hover_cursor(egui::CursorIcon::PointingHand);
-        if resp.clicked() {
+        let available = enabled.get(i).copied().unwrap_or(true) && ui.is_enabled();
+        let sense = if available { Sense::click() } else { Sense::hover() };
+        let resp = ui.interact(r, egui::Id::unique(id).with(i), sense).accessible_name(i18n::tr(label));
+        let resp = if available { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
+        if available && resp.clicked() {
             clicked = Some(i);
         }
-        let c = if i == selected {
+        let c = if !enabled.get(i).copied().unwrap_or(true) {
+            t.text_tertiary.gamma_multiply(0.6)
+        } else if i == selected {
             t.text_primary
         } else if resp.hovered() {
             t.text_primary

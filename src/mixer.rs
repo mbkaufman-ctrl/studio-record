@@ -198,6 +198,38 @@ pub enum PipShape {
     Circle,
 }
 
+/// The size of the separate camera recording.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CameraSize {
+    P720,
+    #[default]
+    P1080,
+    P1440,
+    P2160,
+}
+
+impl CameraSize {
+    pub const ALL: [CameraSize; 4] = [CameraSize::P720, CameraSize::P1080, CameraSize::P1440, CameraSize::P2160];
+
+    pub fn dims(self) -> (u32, u32) {
+        match self {
+            CameraSize::P720 => (1280, 720),
+            CameraSize::P1080 => (1920, 1080),
+            CameraSize::P1440 => (2560, 1440),
+            CameraSize::P2160 => (3840, 2160),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CameraSize::P720 => "720p",
+            CameraSize::P1080 => "1080p",
+            CameraSize::P1440 => "1440p",
+            CameraSize::P2160 => "4K",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OutputSize {
     P720,

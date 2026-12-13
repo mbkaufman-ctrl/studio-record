@@ -63,6 +63,9 @@ pub struct CaptureOptions {
     pub max_height: u32,
     pub fps: u32,
     pub screen_audio: Option<crate::recording_audio::ScreenAudioFeed>,
+    /// Pick the camera's own format for exactly this size (2560×1440 has
+    /// no session preset). Used for the separate camera recording.
+    pub exact_camera_format: bool,
 }
 
 pub fn screen_audio_supported() -> bool {

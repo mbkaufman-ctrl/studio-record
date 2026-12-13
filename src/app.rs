@@ -6,7 +6,7 @@ use crate::link::{self, LinkPage};
 use crate::permissions::{self, Kind as PermKind, Status as PermStatus};
 use crate::capture::{self, CaptureHandle, CaptureOptions, DeviceInfo, DeviceKind, DeviceWatcher, Permission, SourceState};
 use crate::icons::{self, Icon};
-use crate::mixer::{self, Layout, MixSettings, Mixer, OutputSize, Overlay, PipShape, Role, Scene, Transition, WindowSource};
+use crate::mixer::{self, CameraSize, Layout, MixSettings, Mixer, OutputSize, Overlay, PipShape, Role, Scene, Transition, WindowSource};
 use crate::recorder::{self, RecStatus, RecordRequest, Recording};
 use crate::recording_audio::{self, AudioCapture, InputState, InputTrack, ScreenAudioFeed, ScreenAudioRequest};
 use crate::theme::{self, ThemeChoice, Tokens, R, R_SM, S12, S16, S4, S8};
@@ -39,6 +39,9 @@ pub struct Settings {
     pub active_scene: usize,
     pub folder: Option<PathBuf>,
     pub high_quality: bool,
+    /// Also record the camera alone, to a second file.
+    pub camera_file: bool,
+    pub camera_file_size: CameraSize,
     pub recording_prefix: String,
     pub recording_timestamp: bool,
     pub standby_text: String,
@@ -86,6 +89,8 @@ impl Default for Settings {
             active_scene: 0,
             folder: None,
             high_quality: false,
+            camera_file: false,
+            camera_file_size: CameraSize::default(),
             recording_prefix: "StudioRecord".into(),
             recording_timestamp: true,
             standby_text: String::new(),
@@ -348,6 +353,8 @@ pub struct StudioApp {
     call_audio_feed: ScreenAudioFeed,
     /// The call app and its short name, shown on the Live button.
     call_app: Option<(call_app::Listener, Option<String>)>,
+    /// The current camera's recordable heights, by device ID.
+    camera_heights: Option<(String, Vec<u32>)>,
     call_screen_audible: Arc<AtomicBool>,
     call_screen_volume: Arc<AtomicU8>,
     call_mic_volume: Arc<AtomicU8>,
@@ -521,6 +528,7 @@ impl StudioApp {
             call_audio: None,
             call_audio_feed: ScreenAudioFeed::default(),
             call_app: None,
+            camera_heights: None,
             call_screen_audible: Arc::new(AtomicBool::new(false)),
             call_screen_volume: Arc::new(AtomicU8::new(100)),
             call_mic_volume: Arc::new(AtomicU8::new(100)),
@@ -591,7 +599,7 @@ impl StudioApp {
 
     fn capture_opts(&self) -> CaptureOptions {
         let (w, h) = self.s.mix.size.dims();
-        CaptureOptions { max_width: w, max_height: h, fps: self.s.mix.fps, screen_audio: None }
+        CaptureOptions { max_width: w, max_height: h, fps: self.s.mix.fps, screen_audio: None, exact_camera_format: false }
     }
 
     // -- devices -----------------------------------------------------------
@@ -753,7 +761,14 @@ impl StudioApp {
                 }
             }
             if !self.sources.contains_key(&role) {
-                let source_opts = opts.clone();
+                let mut source_opts = opts.clone();
+                if role == Role::Camera && self.s.camera_file {
+                    // The camera file wants the camera at its own size.
+                    let (width, height) = self.camera_file_size().dims();
+                    source_opts.max_width = source_opts.max_width.max(width);
+                    source_opts.max_height = source_opts.max_height.max(height);
+                    source_opts.exact_camera_format = true;
+                }
                 #[cfg(target_os = "macos")]
                 let h = if let Some(selection) = self.system_windows.get(&id) {
                     selection.open(source_opts)
@@ -766,6 +781,40 @@ impl StudioApp {
                 self.sources.insert(role, h);
             }
         }
+    }
+
+    /// The sizes the current camera can record, largest first.
+    fn camera_heights(&mut self) -> Vec<u32> {
+        let id = self.active_device(Role::Camera).clone().unwrap_or_default();
+        let fps = self.s.mix.fps;
+        if self.camera_heights.as_ref().is_none_or(|(cached, _)| *cached != id) {
+            #[cfg(target_os = "macos")]
+            let heights = capture::mac::camera_heights(&id, fps);
+            #[cfg(not(target_os = "macos"))]
+            let heights = { let _ = fps; Vec::new() };
+            self.camera_heights = Some((id, heights));
+        }
+        self.camera_heights.as_ref().map(|(_, heights)| heights.clone()).unwrap_or_default()
+    }
+
+    /// Whether the current camera can record `size`. Unknown cameras can
+    /// try any size.
+    fn camera_supports(&mut self, size: CameraSize) -> bool {
+        let heights = self.camera_heights();
+        heights.is_empty() || heights.contains(&size.dims().1)
+    }
+
+    /// The chosen camera file size, or the largest smaller one the camera
+    /// supports.
+    fn camera_file_size(&mut self) -> CameraSize {
+        let chosen = self.s.camera_file_size;
+        if self.camera_supports(chosen) {
+            return chosen;
+        }
+        CameraSize::ALL.into_iter().rev().filter(|size| size.dims().1 <= chosen.dims().1)
+            .find(|size| self.camera_supports(*size))
+            .or_else(|| CameraSize::ALL.into_iter().rev().find(|size| self.camera_supports(*size)))
+            .unwrap_or(chosen)
     }
 
     fn restart_sources(&mut self) {
@@ -1098,6 +1147,7 @@ impl StudioApp {
             height: h,
             fps: self.s.mix.fps,
             muted: self.mic_muted.clone(),
+            camera: self.camera_file_request(),
         };
         self.mic_meter = None;
         match Recording::start(req) {
@@ -1110,6 +1160,24 @@ impl StudioApp {
             }
             Err(e) => self.toast(e, None, true),
         }
+    }
+
+    /// The camera file for a new recording: at the size the camera is
+    /// delivering now, so every picture fits.
+    fn camera_file_request(&mut self) -> Option<recorder::CameraFileRequest> {
+        if !self.s.camera_file {
+            return None;
+        }
+        let state = self.mixer.state.clone();
+        let latest = move || state.lock().sources.get(&Role::Camera).and_then(|slot| slot.get());
+        let (width, height) = latest().map(|frame| (frame.width, frame.height))
+            .unwrap_or_else(|| self.camera_file_size().dims());
+        Some(recorder::CameraFileRequest {
+            width,
+            height,
+            frames: Box::new(latest),
+            suffix: tr("Camera only").into_owned(),
+        })
     }
 
     fn toggle_vcam(&mut self) {
@@ -1583,6 +1651,13 @@ impl eframe::App for StudioApp {
             }
             if std::env::var("STUDIO_RECORD_TEST_HEBREW").is_ok() {
                 i18n::set(i18n::Lang::He);
+            }
+            // STUDIO_RECORD_TEST_CAMERA=1440,1080,720 shows the camera
+            // recording rows for a camera with those sizes.
+            if let Ok(heights) = std::env::var("STUDIO_RECORD_TEST_CAMERA") {
+                self.s.camera_file = true;
+                let heights = heights.split(',').filter_map(|h| h.trim().parse().ok()).collect();
+                self.camera_heights = Some((self.active_device(Role::Camera).clone().unwrap_or_default(), heights));
             }
             let tall = std::env::var("STUDIO_RECORD_TEST_HEIGHT").ok().and_then(|v| v.parse().ok()).unwrap_or(560.0);
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(640.0, tall)));
@@ -3640,6 +3715,8 @@ impl StudioApp {
             });
         });
         ui.add_space(S8);
+        self.camera_file_settings(ui, t);
+        ui.add_space(S8);
         widgets::caption(ui, t, "Save recordings");
         preference_group(ui, |ui| {
             let folder = self.s.folder();
@@ -3697,6 +3774,61 @@ impl StudioApp {
             {
                 self.s.recording_prefix = "StudioRecord".into();
                 self.s.recording_timestamp = true;
+            }
+        });
+    }
+
+    /// The separate camera recording: on or off, its size, and what the
+    /// camera is delivering right now.
+    fn camera_file_settings(&mut self, ui: &mut Ui, t: &Tokens) {
+        widgets::caption(ui, t, "Camera recording");
+        let idle = self.recording.is_none();
+        preference_group(ui, |ui| {
+            preference_row(ui, 48.0, |ui| {
+                preference_description(ui, t, "Record the camera separately", "A second file with just the camera, for editing and social clips.");
+                ui.with_layout(widgets::end(Align::Center), |ui| {
+                    let on = ui.add_enabled_ui(idle, |ui| {
+                        widgets::switch(ui, t, &mut self.s.camera_file).accessible_name(tr("Record the camera separately")).changed()
+                    }).inner;
+                    if on {
+                        self.sources.remove(&Role::Camera);
+                        self.mixer.set_source(Role::Camera, None);
+                    }
+                });
+            });
+            if !self.s.camera_file {
+                return;
+            }
+            preference_divider(ui);
+            let enabled: Vec<bool> = CameraSize::ALL.into_iter().map(|size| self.camera_supports(size)).collect();
+            let effective = self.camera_file_size();
+            preference_row(ui, 40.0, |ui| {
+                widgets::label(ui, widgets::Txt::new("Camera resolution"));
+                ui.with_layout(widgets::end(Align::Center), |ui| {
+                    let labels = CameraSize::ALL.map(CameraSize::label);
+                    let selected = CameraSize::ALL.iter().position(|size| *size == effective).unwrap_or(1);
+                    let choice = ui.add_enabled_ui(idle, |ui| {
+                        widgets::preference_segments_enabled(ui, t, "camera-file-size", &labels, selected, PREFERENCE_CONTROL_WIDTH, &enabled)
+                    }).inner;
+                    if let Some(index) = choice {
+                        if CameraSize::ALL[index] != self.s.camera_file_size {
+                            self.s.camera_file_size = CameraSize::ALL[index];
+                            self.sources.remove(&Role::Camera);
+                            self.mixer.set_source(Role::Camera, None);
+                        }
+                    }
+                });
+            });
+            // What actually arrives, so a camera that falls short shows
+            // before the lesson, not after.
+            let live = self.sources.get(&Role::Camera).and_then(|source| source.slot.get().map(|frame| (frame.width, frame.height, source.fps())));
+            if let Some((width, height, fps)) = live {
+                preference_divider(ui);
+                let short = height < effective.dims().1 || fps > 0.0 && fps < self.s.mix.fps as f32 * 0.85;
+                let detail = trf("Camera now: {}", &[&format!("{width}×{height} · {fps:.0} fps")]);
+                preference_row(ui, 36.0, |ui| {
+                    widgets::label(ui, widgets::Txt::new(detail).font(font(12.0)).color(if short { t.warning } else { t.text_secondary }));
+                });
             }
         });
     }
