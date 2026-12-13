@@ -721,6 +721,10 @@ fn run_sck_stream(ctx: &CaptureCtx, source: SckSource, audio_only: bool) -> Resu
         let config = SCStreamConfiguration::new();
         let (w, h) = fit(source.width * source.scale, source.height * source.scale,
             f64::from(ctx.opts.max_width), f64::from(ctx.opts.max_height));
+        config.setScalesToFit(true);
+        if config.respondsToSelector(objc2::sel!(setCaptureResolution:)) {
+            config.setCaptureResolution(objc2_screen_capture_kit::SCCaptureResolutionType::Best);
+        }
         config.setWidth(w);
         config.setHeight(h);
         config.setPixelFormat(kCVPixelFormatType_32BGRA);
