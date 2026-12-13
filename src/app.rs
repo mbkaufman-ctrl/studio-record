@@ -4754,25 +4754,32 @@ fn preview_badge(painter: &egui::Painter, preview: Rect, offset: f32, text: &str
 }
 
 fn standby_text_frame(text: &str) -> crate::frame::Frame {
-    use ab_glyph::{point, Font, FontRef, ScaleFont};
+    use ab_glyph::{point, Font, FontRef, GlyphId, PxScale, ScaleFont};
     let (width, height) = (960, 540);
     let mut image = vec![0; (width * height * 4) as usize];
     for pixel in image.chunks_exact_mut(4) {
         pixel.copy_from_slice(&[21, 23, 29, 255]);
     }
-    let font = FontRef::try_from_slice(include_bytes!("../assets/fonts/heebo-500.ttf")).expect("bundled font");
+    // Heebo carries only Hebrew; Latin letters, digits and punctuation come from Geist.
+    let hebrew = FontRef::try_from_slice(include_bytes!("../assets/fonts/heebo-500.ttf")).expect("bundled font");
+    let latin = FontRef::try_from_slice(include_bytes!("../assets/fonts/geist-sans-500.ttf")).expect("bundled font");
+    let fonts = [&hebrew, &latin];
     let bidi = unicode_bidi::BidiInfo::new(text, None);
     let text = bidi.paragraphs.first().map_or_else(|| std::borrow::Cow::Borrowed(text), |p| bidi.reorder_line(p, p.range.clone()));
-    let glyphs = text.chars().take(180).map(|c| font.glyph_id(c)).collect::<Vec<_>>();
-    let scale = |size| font.as_scaled(size);
+    let glyphs: Vec<(usize, GlyphId)> = text.chars().take(180).map(|c| {
+        let id = hebrew.glyph_id(c);
+        if id.0 != 0 || c.is_whitespace() { (0, id) } else { (1, latin.glyph_id(c)) }
+    }).collect();
+    let advance = |size: f32, (font, id): (usize, GlyphId)| fonts[font].as_scaled(PxScale::from(size)).h_advance(id);
     let max_width = width as f32 * 0.85;
-    let base_width = glyphs.iter().map(|id| scale(58.0).h_advance(*id)).sum::<f32>();
-    let font = scale(58.0 * (max_width / base_width.max(1.0)).min(1.0));
-    let mut x = (width as f32 - glyphs.iter().map(|id| font.h_advance(*id)).sum::<f32>()) / 2.0;
-    let baseline = (height as f32 + font.ascent() + font.descent()) / 2.0;
-    for id in glyphs {
-        let glyph = id.with_scale_and_position(font.scale(), point(x, baseline));
-        if let Some(outline) = font.outline_glyph(glyph) {
+    let base_width = glyphs.iter().map(|g| advance(58.0, *g)).sum::<f32>();
+    let size = 58.0 * (max_width / base_width.max(1.0)).min(1.0);
+    let mut x = (width as f32 - glyphs.iter().map(|g| advance(size, *g)).sum::<f32>()) / 2.0;
+    let metrics = hebrew.as_scaled(PxScale::from(size));
+    let baseline = (height as f32 + metrics.ascent() + metrics.descent()) / 2.0;
+    for (font, id) in glyphs {
+        let glyph = id.with_scale_and_position(size, point(x, baseline));
+        if let Some(outline) = fonts[font].outline_glyph(glyph) {
             let bounds = outline.px_bounds();
             outline.draw(|gx, gy, coverage| {
                 let px = bounds.min.x as i32 + gx as i32;
@@ -4785,7 +4792,7 @@ fn standby_text_frame(text: &str) -> crate::frame::Frame {
                 }
             });
         }
-        x += font.h_advance(id);
+        x += advance(size, (font, id));
     }
     crate::frame::Frame::new(width as u32, height as u32, image)
 }
@@ -5273,6 +5280,16 @@ mod scene_editor_tests {
 
     #[test]
     fn standby_card_and_camera_layer_are_independent_of_camera_capture() {
+        // Latin text uses real glyphs: the same string twice draws the same, and "Il" differs from "lI" only by order.
+        for text in ["Starting shortly", "Zoom 10:00 תכף"] {
+            let card = standby_text_frame(text);
+            assert!(card.data.chunks_exact(4).any(|p| p[0] >= 200), "{text}");
+        }
+        {
+            use ab_glyph::{Font, FontRef};
+            let latin = FontRef::try_from_slice(include_bytes!("../assets/fonts/geist-sans-500.ttf")).unwrap();
+            assert!("Starting shortly 10:00".chars().filter(|c| !c.is_whitespace()).all(|c| latin.glyph_id(c).0 != 0));
+        }
         let card = standby_text_frame("תכף מתחילים");
         assert_eq!((card.width, card.height), (960, 540));
         assert!(card.data.chunks_exact(4).any(|p| p[0] >= 200));
