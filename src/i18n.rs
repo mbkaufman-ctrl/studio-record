@@ -560,7 +560,7 @@ static HE: &[(&str, &str)] = &[
     ("Your voice through Studio Record, with Mute", "הקול שלכם דרך Studio Record, עם השתקה"),
     ("Live. In your call, pick the microphone \"{}\".", "פעיל. בשיחה, בחרו במיקרופון \"{}\"."),
     ("Open output window to share", "פתיחת חלון פלט לשיתוף"),
-    ("A clean window with just the picture — choose it when you share a window in a call.", "חלון נקי עם התמונה בלבד — בחרו בו כשמשתפים חלון בשיחה."),
+    ("Just the picture, full size — share this window in a call. Drag to move it; Esc closes it.", "התמונה בלבד, בגודל מלא — שתפו את החלון הזה בשיחה. גוררים כדי להזיז, Esc סוגר."),
     ("Quality", "איכות"),
     ("Saves to", "נשמר אל"),
     ("Open the recordings folder", "פתיחת תיקיית ההקלטות"),

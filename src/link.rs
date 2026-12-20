@@ -111,6 +111,18 @@ mod mac {
         }
     }
 
+    /// Keeps the page window ordered in, so WebKit treats the page as
+    /// visible and runs its animations, but out of sight: off-screen,
+    /// transparent, click-through, and left out of screen sharing lists.
+    unsafe fn park(window: &NSWindow) {
+        window.setFrameOrigin(NSPoint::new(-30000.0, -30000.0));
+        window.setAlphaValue(0.0);
+        window.setIgnoresMouseEvents(true);
+        window.setSharingType(objc2_app_kit::NSWindowSharingType::None);
+        window.setExcludedFromWindowsMenu(true);
+        window.orderBack(None);
+    }
+
     pub struct LinkPage {
         observer: Retained<PageObserver>,
         window: Retained<NSWindow>,
@@ -150,9 +162,17 @@ mod mac {
                 )));
                 window.setContentView(Some(&web));
                 window.setContentAspectRatio(NSSize::new(PAGE_W, PAGE_H));
-                // Parked off-screen until "Show page" — it keeps rendering.
-                window.setFrameOrigin(NSPoint::new(-30000.0, -30000.0));
-                window.orderOut(None);
+                // WebKit freezes CSS animations and transitions on a page it
+                // thinks no one sees: decks that fade between slides then
+                // stick halfway, stacked or blank. An off-screen window counts
+                // as unseen while occlusion detection is on, so turn it off and
+                // keep the window ordered in (see `park`).
+                let sel = sel!(_setWindowOcclusionDetectionEnabled:);
+                let responds: bool = msg_send![&*web, respondsToSelector: sel];
+                if responds {
+                    let _: () = msg_send![&*web, _setWindowOcclusionDetectionEnabled: false];
+                }
+                park(&window);
                 let error = Arc::new(Mutex::new(None));
                 let observer = PageObserver::alloc(mtm).set_ivars(NavigationState {
                     ready: AtomicBool::new(false), error: error.clone(),
@@ -276,14 +296,16 @@ mod mac {
             self.shown = show;
             unsafe {
                 if show {
+                    self.window.setAlphaValue(1.0);
+                    self.window.setIgnoresMouseEvents(false);
+                    self.window.setSharingType(objc2_app_kit::NSWindowSharingType::ReadOnly);
                     self.window.center();
                     self.window.makeKeyAndOrderFront(None);
                     let app = objc2_app_kit::NSApplication::sharedApplication(MainThreadMarker::from(&*self.window));
                     #[allow(deprecated)]
                     app.activateIgnoringOtherApps(true);
                 } else {
-                    self.window.setFrameOrigin(NSPoint::new(-30000.0, -30000.0));
-                    self.window.orderOut(None);
+                    park(&self.window);
                 }
             }
         }
