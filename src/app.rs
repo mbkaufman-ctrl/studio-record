@@ -3673,7 +3673,7 @@ impl StudioApp {
             preference_divider(ui);
             preference_row(ui, 50.0, |ui| {
                 preference_detail(ui, t, "Output window",
-                    "A clean window with just the picture — choose it when you share a window in a call.", t.text_secondary);
+                    "Just the picture, full size — share this window in a call. Drag to move it; Esc closes it.", t.text_secondary);
                 ui.with_layout(widgets::end(Align::Center), |ui| {
                     if widgets::button(ui, t, Variant::Outline, Some(Icon::Window), "Open", None, None, 24.0).clicked() {
                         self.output_window = true;
@@ -4315,31 +4315,54 @@ impl StudioApp {
 
     fn extra_windows(&mut self, ctx: &egui::Context, t: &Tokens) {
         if self.output_window {
-            let tex = self.program_tex.as_ref().map(|t| t.id());
-            let mut close = false;
-            ctx.show_viewport_immediate(
-                egui::ViewportId::from_hash_of("output-window"),
-                egui::ViewportBuilder::default().with_title(tr("Studio Record — Output")).with_inner_size([960.0, 540.0]).with_min_inner_size([320.0, 180.0]),
-                |ui, _| {
-                    egui::CentralPanel::no_frame().frame(egui::Frame::new().fill(Color32::BLACK)).show(ui, |ui| {
-                        let r = ui.max_rect();
-                        let w = r.width().min(r.height() * 16.0 / 9.0);
-                        let rr = Rect::from_center_size(r.center(), vec2(w, w * 9.0 / 16.0));
-                        if let Some(id) = tex {
-                            ui.painter().image(id, rr, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
-                        }
-                    });
-                    if ui.ctx().input(|i| i.viewport().close_requested()) {
-                        close = true;
-                    }
-                },
-            );
-            if close {
-                self.output_window = false;
-            }
+            self.output_window_viewport(ctx);
         }
         if self.mini || self.floated_from_minimize {
             self.control_panel(ctx, t);
+        }
+    }
+
+    /// The output window: just the picture, for sharing a window in a call.
+    /// No title bar (it would be shared too), and one screen pixel per
+    /// picture pixel, so a call app captures it at full resolution. Drag it
+    /// anywhere to move it; Esc or the Output button closes it.
+    fn output_window_viewport(&mut self, ctx: &egui::Context) {
+        let tex = self.program_tex.as_ref().map(|t| (t.id(), t.size_vec2()));
+        let (w, h) = self.s.mix.size.dims();
+        let scale = ctx.input(|i| i.viewport().native_pixels_per_point).unwrap_or(1.0).max(0.5);
+        let size = vec2(w as f32 / scale, h as f32 / scale);
+        let mut close = false;
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("output-window"),
+            egui::ViewportBuilder::default().with_title(tr("Studio Record — Output"))
+                .with_inner_size(size).with_decorations(false).with_resizable(false).with_position([0.0, 0.0]),
+            |ui, _| {
+                // Keep exactly one pixel per picture pixel on this screen.
+                let (scale, inner) = ui.input(|i| (i.viewport().native_pixels_per_point.unwrap_or(1.0).max(0.5), i.viewport().inner_rect));
+                let want = vec2(w as f32 / scale, h as f32 / scale);
+                if inner.is_some_and(|r| (r.size() - want).length() > 1.0) {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::InnerSize(want));
+                }
+                egui::CentralPanel::no_frame().frame(egui::Frame::new().fill(Color32::BLACK)).show(ui, |ui| {
+                    let r = ui.max_rect();
+                    if let Some((id, _)) = tex {
+                        ui.painter().image(id, r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                    }
+                    let drag = ui.interact(r, ui.scope_id().with("output-move"), Sense::click_and_drag());
+                    if drag.drag_started() {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    }
+                });
+                if ui.input(|i| i.viewport().close_requested() || i.key_pressed(egui::Key::Escape)) {
+                    close = true;
+                }
+            },
+        );
+        // A call app shares this window even while other windows cover it,
+        // so keep drawing when the studio window is hidden too.
+        ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+        if close {
+            self.output_window = false;
         }
     }
 
