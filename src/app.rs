@@ -4565,7 +4565,7 @@ impl StudioApp {
         let mut selected = None;
         let mut edit = None;
         let (bounds, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
-        ui.painter().rect_filled(bounds, 9, Color32::from_rgb(231, 231, 236));
+        ui.painter().rect(bounds, 9, Color32::from_rgb(218, 218, 225), Stroke::new(1.0, Color32::from_rgb(198, 198, 208)), StrokeKind::Inside);
         let inset = bounds.shrink(3.0);
         let mut strip = ui.new_child(egui::UiBuilder::new().max_rect(inset).layout(egui::Layout::top_down(Align::Min)));
         strip.shrink_clip_rect(bounds);

@@ -360,12 +360,15 @@ pub fn fit_caption(painter: &egui::Painter, caption: &str, short: Option<&str>, 
 pub fn scene_tab(ui: &mut Ui, t: &Tokens, size: egui::Vec2, number: usize, name: &str, active: bool, compact: bool) -> Response {
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let paint = ui.painter().with_clip_rect(rect.shrink(1.0));
-    if active || response.hovered() {
-        paint.rect(rect, R_SM, if active { t.bg_elevated } else { t.hover_tint },
-            Stroke::new(1.0, if active { t.border_default } else { Color32::TRANSPARENT }), StrokeKind::Inside);
+    if active {
+        // A lifted tile: a soft shadow under a crisp white card.
+        ui.painter().rect_filled(rect.translate(vec2(0.0, 1.0)).shrink(1.0), R_SM, Color32::from_black_alpha(45));
+        paint.rect(rect, R_SM, t.bg_elevated, Stroke::new(1.0, Color32::from_black_alpha(50)), StrokeKind::Inside);
+    } else if response.hovered() {
+        paint.rect_filled(rect, R_SM, Color32::from_black_alpha(14));
     }
     let title = number.to_string();
-    let color = if active { t.accent } else { t.text_secondary };
+    let color = if active { t.accent } else { t.text_primary };
     if compact {
         paint_text(&paint, rect.center(), Align2::CENTER_CENTER, &title, font_semibold(14.0), color);
     } else {
